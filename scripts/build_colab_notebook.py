@@ -116,9 +116,10 @@ from typing import Any
 # === YOUR COLAB CREDIT LIMIT CONTROLS ===
 STARTING_COMPUTE_UNITS = None  # Optional: e.g. 95.0 (from Colab top-right RAM/Disk -> Resources pane)
 COLAB_CU_PER_HR = None         # Optional: override hourly burn rate if shown in Resources pane
-MAX_SESSION_CU = 3.0           # HARD STOP: auto-blocks new experiments if this session exceeds 3.0 CU
+HEAVY_H100_ROOFLINE = True     # True = on 80GB H100/A100, runs 14B model up to C=128 to saturate HBM3, Compute & KV Cache!
+CREDIT_SAVER_MODE = True       # Applies on smaller GPUs (L4/T4); on 80GB H100, HEAVY_H100_ROOFLINE auto-engages
+MAX_SESSION_CU = 5.0           # HARD STOP: auto-blocks new experiments if this session exceeds 5.0 CU
 MIN_RESERVE_CU = 15.0          # HARD RESERVE: auto-blocks if account balance would drop below 15.0 CU
-CREDIT_SAVER_MODE = True       # True = fast 4-6 min lab (3B model); False = full 7B H100 sweep
 
 assert torch.cuda.is_available(), "No GPU detected! Go to Runtime -> Change runtime type -> Select L4, A100, or H100."
 
@@ -259,7 +260,16 @@ SUPPORTS_BF16 = (cc_major, cc_minor) >= (8, 0)
 SUPPORTS_FP8 = (cc_major, cc_minor) >= (8, 9)  # L4 (SM89) & H100 (SM90)
 
 BASELINE_DTYPE = "bfloat16" if SUPPORTS_BF16 else "half"
-if CREDIT_SAVER_MODE or vram_gb < 22:
+if HEAVY_H100_ROOFLINE and vram_gb >= 70:
+    # Heavy H100/A100 Roofline Profile: Qwen2.5-14B (~29.5 GB BF16, ~14.8 GB FP8)
+    # Pushes HBM3 bandwidth (MBU), Hopper Tensor Cores (MFU), and KV Cache saturation!
+    MODEL_ID = "Qwen/Qwen2.5-14B-Instruct"
+    MAX_MODEL_LEN = 8192
+    SWEEP_CONCURRENCIES = (1, 16, 64, 128)
+    SWEEP_REQS = 32
+    SWEEP_MAX_TOKENS = 96
+    SWEEP_WARMUP = 2
+elif CREDIT_SAVER_MODE or vram_gb < 22:
     MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
     MAX_MODEL_LEN = 8192
     SWEEP_CONCURRENCIES = (1, 8, 24)
@@ -288,7 +298,7 @@ print(f"Mode:   CREDIT_SAVER_MODE={CREDIT_SAVER_MODE} -> MODEL={MODEL_ID}")
 print(f"Sweep:  C={SWEEP_CONCURRENCIES}, reqs/level={SWEEP_REQS}, max_tokens={SWEEP_MAX_TOKENS}")
 print("=" * 72)
 
-guard.print_hardware_optimizer(need_fp8=True, model_params_b=3.0 if CREDIT_SAVER_MODE else 7.0)
+guard.print_hardware_optimizer(need_fp8=True, model_params_b=14.0 if "14B" in MODEL_ID else (3.0 if "3B" in MODEL_ID else 7.0))
 report_credit_usage("Hardware Check")
 """
         )
@@ -588,6 +598,28 @@ def build_workload(workload_name: str, num_requests: int, max_tokens: int = 64) 
                         tag="short_decode",
                     )
                 )
+        return samples
+
+    if workload_name == "compute_kv_stress":
+        # Unique ~1,800-token prompts x high concurrency -> stresses Hopper Tensor Cores
+        # (prefill compute), HBM3 bandwidth (decode), AND KV cache memory saturation!
+        for i in range(num_requests):
+            unique_logs = "\\n".join(
+                f"Req={i:04d} Line={j:03d} gpu=h100-sxm5 sm_clock=1980MHz hbm3_bw=3350GBs "
+                f"kv_block={((i * 37 + j * 13) % 4096):04d} batch_tokens={2048 + ((i + j) % 512)} ok=true"
+                for j in range(1, 55)
+            )
+            samples.append(
+                PromptSample(
+                    request_id=f"stress-{i:04d}",
+                    messages=[
+                        {"role": "system", "content": "Analyze GPU telemetry and summarize bottlenecks concisely."},
+                        {"role": "user", "content": f"Telemetry dump #{i}:\\n{unique_logs}\\nGive a 3-point summary."},
+                    ],
+                    max_tokens=max_tokens,
+                    tag="compute_kv_stress",
+                )
+            )
         return samples
 
     raise ValueError(f"Unknown workload: {workload_name}")
@@ -916,7 +948,8 @@ async def run_sweep(
 
         sweep_rows: list[dict[str, Any]] = []
         for c in concurrencies:
-            n_req = max(requests_per_level, c)
+            # Smart per-concurrency sample count: fast C=1 (8 reqs) + full parallel saturation at C=64/128!
+            n_req = 8 if c == 1 else max(min(requests_per_level, c * 2), c)
             samples = build_workload(workload, n_req, max_tokens=max_tokens)
             sem = asyncio.Semaphore(c)
             collector = TelemetryCollector(BASE_URL)
@@ -1025,6 +1058,8 @@ await run_e2e_test_suite()
 await run_sweep("00_baseline_bf16", workload="balanced_chat")
 await run_sweep("00_baseline_bf16", workload="mixed_long_prefill")
 await run_sweep("00_baseline_bf16", workload="shared_prefix_rag")
+if vram_gb >= 70:
+    await run_sweep("00_baseline_bf16", workload="compute_kv_stress")
 report_credit_usage("After Step 0 Baseline")
 """
         )
@@ -1149,6 +1184,8 @@ else:
     await run_sweep("05_fp8_weights_and_kv", workload="balanced_chat")
     await run_sweep("05_fp8_weights_and_kv", workload="mixed_long_prefill")
     await run_sweep("05_fp8_weights_and_kv", workload="shared_prefix_rag")
+    if vram_gb >= 70:
+        await run_sweep("05_fp8_weights_and_kv", workload="compute_kv_stress")
     report_credit_usage("After Step 5 FP8")
 """
         )
@@ -1183,6 +1220,8 @@ from IPython.display import Markdown, display
 def diagnose_row(row: dict[str, Any]) -> str:
     tel = row["telemetry"]
     hints: list[str] = []
+    if row.get("failed_requests", 0) > 0:
+        hints.append(f"ERROR: {row['failed_requests']}/{row['num_requests']} requests failed — inspect HTTP errors above!")
     if tel.get("preemptions_delta", 0) > 0:
         hints.append("KV thrashing (preemptions>0) -> raise gpu-memory-utilization or enable --kv-cache-dtype=fp8")
     elif tel.get("kv_cache_peak_pct", 0.0) > 90.0:
@@ -1198,10 +1237,12 @@ by_wl: dict[str, list[dict[str, Any]]] = {}
 for rep in sorted(ALL_REPORTS, key=lambda r: (r["experiment"], r["workload"])):
     by_wl.setdefault(rep["workload"], []).append(rep)
 
-# MIT 6.5940 Roofline MBU Check on Baseline C=1
-model_params_b = 3.09 if "3B" in MODEL_ID else (7.62 if "7B" in MODEL_ID else 8.03)
+# MIT 6.5940 Roofline MBU & MFU Check
+model_params_b = 14.77 if "14B" in MODEL_ID else (3.09 if "3B" in MODEL_ID else (7.62 if "7B" in MODEL_ID else 8.03))
 weight_gb_bf16 = model_params_b * 2.0
 bw_tb_s = guard.spec.hbm_bw_tb_s
+peak_bf16_tflops = 989.0 if "H100" in gpu_name.upper() else (312.0 if "A100" in gpu_name.upper() else 121.0)
+peak_fp8_tflops = 1979.0 if "H100" in gpu_name.upper() else (242.0 if "L4" in gpu_name.upper() else peak_bf16_tflops)
 
 md_lines = [
     f"# Real Hardware Graduate Lab Report ({gpu_name} | {MODEL_ID})\\n",
@@ -1234,16 +1275,18 @@ for wl, group in by_wl.items():
         )
         diags.append(f"- **`{rep['experiment']}`**: {diagnose_row(row)}")
 
-    # Add MIT MBU check if balanced_chat baseline C=1 exists
-    if wl == "balanced_chat" and group:
+    # Add MIT MBU (C=1 memory bandwidth) + MFU (Peak C compute utilization) checks
+    if wl in ("balanced_chat", "compute_kv_stress") and group:
         c1 = next((r for r in group[0]["sweep"] if r["concurrency"] == 1), None)
+        c_max_row = group[0]["sweep"][-1]
         if c1 and c1["tpot_ms"]["p50"] > 0:
             eff_bw = weight_gb_bf16 / (c1["tpot_ms"]["p50"] / 1000.0) / 1000.0
             mbu_pct = min(100.0, eff_bw / bw_tb_s * 100.0)
+            mfu_pct = (2.0 * (model_params_b * 1e9) * c_max_row["output_throughput_tps"]) / (peak_bf16_tflops * 1e12) * 100.0
             md_lines.append(
-                f"\\n> **MIT 6.5940 Roofline Check (`00_baseline_bf16`, C=1):** "
-                f"Measured TPOT={c1['tpot_ms']['p50']:.1f}ms -> Effective HBM BW={eff_bw:.2f} TB/s "
-                f"(**MBU = {mbu_pct:.1f}%** of {bw_tb_s:.2f} TB/s peak)."
+                f"\\n> **MIT 6.5940 Roofline Check (`00_baseline_bf16`):** "
+                f"C=1 TPOT={c1['tpot_ms']['p50']:.1f}ms -> **MBU = {mbu_pct:.1f}%** ({eff_bw:.2f}/{bw_tb_s:.2f} TB/s HBM) | "
+                f"C={c_max_row['concurrency']} Out={c_max_row['output_throughput_tps']:.1f} tok/s -> **Decode MFU = {mfu_pct:.1f}%** of {peak_bf16_tflops:.0f} TFLOPS BF16."
             )
 
     md_lines.append("\\n**CMU Bottleneck Attribution:**\\n" + "\\n".join(diags) + "\\n")
