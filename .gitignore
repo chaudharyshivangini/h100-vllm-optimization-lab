@@ -1,0 +1,17 @@
+# Python
+__pycache__/
+*.py[cod]
+.pytest_cache/
+.venv/
+venv/
+
+# Local benchmark outputs & logs
+results/
+results_demo/
+*.log
+
+# Local personal Google Drive sync metadata (keep File IDs / email local)
+.gdrive_sync.json
+
+# OS
+.DS_Store
