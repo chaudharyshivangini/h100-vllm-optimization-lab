@@ -297,13 +297,24 @@ SUPPORTS_FP8 = (cc_major, cc_minor) >= (8, 9)  # L4 (SM89) & H100 (SM90)
 BASELINE_DTYPE = "bfloat16" if SUPPORTS_BF16 else "half"
 if vram_gb >= 70:
     # Full Heavy H100/A100-80GB Roofline Profile: Qwen2.5-14B (~29.5 GB BF16, ~14.8 GB FP8)
-    # Pushes HBM3 bandwidth (MBU), Hopper Tensor Cores (MFU), and KV Cache saturation!
     MODEL_ID = "Qwen/Qwen2.5-14B-Instruct"
     MAX_MODEL_LEN = 8192
     SWEEP_CONCURRENCIES = (1, 16, 64, 128)
     SWEEP_REQS = 32
     SWEEP_MAX_TOKENS = 96
     SWEEP_WARMUP = 2
+    CHUNKED_BATCH_TOKENS = 2048
+    FP8_BATCH_TOKENS = 4096
+elif vram_gb >= 35:
+    # A100-40GB Profile: Qwen2.5-7B (~15.2 GB BF16)
+    MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
+    MAX_MODEL_LEN = 8192
+    SWEEP_CONCURRENCIES = (1, 8, 32, 64)
+    SWEEP_REQS = 24
+    SWEEP_MAX_TOKENS = 96
+    SWEEP_WARMUP = 2
+    CHUNKED_BATCH_TOKENS = 2048
+    FP8_BATCH_TOKENS = 4096
 elif vram_gb >= 20:
     # Full L4-24GB Profile: Qwen2.5-3B (~6.2 GB BF16, ~3.1 GB FP8) with 8192 ctx
     MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
@@ -312,24 +323,31 @@ elif vram_gb >= 20:
     SWEEP_REQS = 24
     SWEEP_MAX_TOKENS = 96
     SWEEP_WARMUP = 2
+    CHUNKED_BATCH_TOKENS = 1024
+    FP8_BATCH_TOKENS = 2048
 else:
+    # T4-16GB (SM75) Profile: FP16 only (no BF16/FP8, no FlashAttention-2)
     MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
     MAX_MODEL_LEN = 4096
     SWEEP_CONCURRENCIES = (1, 8, 16)
     SWEEP_REQS = 16
     SWEEP_MAX_TOKENS = 64
     SWEEP_WARMUP = 2
+    CHUNKED_BATCH_TOKENS = 1024
+    FP8_BATCH_TOKENS = 1024
 
-# Speedups that reduce cold-boot idle waste without affecting benchmark results:
+# Safe boot speedups across ALL GPU generations:
+# - hf_transfer: fast Rust Hugging Face downloads
+# - VLLM_USE_FLASHINFER_SAMPLER=0: avoids ~4 min first-boot FlashInfer sampler JIT on all GPUs
+# - Let vLLM auto-pick the best attention backend per GPU & dtype (FA3 on H100, FlashInfer on L4 FP8, XFormers on T4 SM75)
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-os.environ.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 
 print("=" * 72)
 print(f"Python: {platform.python_version()} | PyTorch: {torch.__version__} | CUDA: {torch.version.cuda}")
 print(f"GPU:    {gpu_name} | Compute Capability: SM{cc_major}{cc_minor} | VRAM: {vram_gb:.1f} GB")
-print(f"Profile: MODEL={MODEL_ID} | MAX_MODEL_LEN={MAX_MODEL_LEN}")
-print(f"Sweep:  C={SWEEP_CONCURRENCIES}, max_tokens={SWEEP_MAX_TOKENS} | Idle Watchdog={IDLE_DISCONNECT_MINUTES}m (HARD_BLOCK={HARD_BLOCK_EXPERIMENTS})")
+print(f"Profile: MODEL={MODEL_ID} | DTYPE={BASELINE_DTYPE} | MAX_MODEL_LEN={MAX_MODEL_LEN}")
+print(f"Sweep:  C={SWEEP_CONCURRENCIES}, max_tokens={SWEEP_MAX_TOKENS}, chunk_tokens={CHUNKED_BATCH_TOKENS} | Idle Watchdog={IDLE_DISCONNECT_MINUTES}m")
 print("=" * 72)
 
 guard.print_hardware_optimizer(need_fp8=True, model_params_b=14.0 if "14B" in MODEL_ID else (3.0 if "3B" in MODEL_ID else 7.0))
@@ -496,11 +514,16 @@ class VLLMServerManager:
         print("=" * 72)
 
         log_f = self.log_path.open("wb")
+        proc_env = os.environ.copy()
+        # Let vLLM auto-select its optimal FP8-KV attention backend (FA3/FlashInfer) when --kv-cache-dtype=fp8 is used
+        if any("kv-cache-dtype=fp8" in a for a in vllm_args):
+            proc_env.pop("VLLM_ATTENTION_BACKEND", None)
         self.proc = subprocess.Popen(
             cmd,
             stdout=log_f,
             stderr=subprocess.STDOUT,
             start_new_session=True,
+            env=proc_env,
         )
 
         t0 = time.monotonic()
@@ -931,6 +954,7 @@ async def run_e2e_test_suite(base_url: str = BASE_URL, slos: dict[str, float] = 
             },
             timeout=30.0,
         )
+        assert r_math.status_code == 200, f"Math guardrail HTTP {r_math.status_code}: {r_math.text[:200]}"
         ans_math = r_math.json()["choices"][0]["message"]["content"]
         assert "391" in ans_math, f"Math guardrail failed! Got: {ans_math!r}"
 
@@ -943,6 +967,7 @@ async def run_e2e_test_suite(base_url: str = BASE_URL, slos: dict[str, float] = 
             },
             timeout=30.0,
         )
+        assert r_json.status_code == 200, f"JSON guardrail HTTP {r_json.status_code}: {r_json.text[:200]}"
         raw_j = r_json.json()["choices"][0]["message"]["content"]
         m_j = re.search(r"\\{.*\\}", raw_j, re.DOTALL)
         assert m_j and json.loads(m_j.group(0)).get("status") == "ok", f"JSON guardrail failed: {raw_j!r}"
@@ -982,7 +1007,10 @@ async def run_sweep(
 
         if warmup > 0:
             ws = build_workload(workload, warmup, max_tokens=20)
-            await asyncio.gather(*(stream_chat_completion(client, BASE_URL, model, s.request_id, s.messages, max_tokens=20) for s in ws))
+            # Run 1 sequential priming request first (ensures APC prefix KV blocks are resident before sweep!)
+            await stream_chat_completion(client, BASE_URL, model, ws[0].request_id, ws[0].messages, max_tokens=20)
+            if len(ws) > 1:
+                await asyncio.gather(*(stream_chat_completion(client, BASE_URL, model, s.request_id, s.messages, max_tokens=20) for s in ws[1:]))
 
         sweep_rows: list[dict[str, Any]] = []
         for c in concurrencies:
@@ -1096,7 +1124,7 @@ await run_e2e_test_suite()
 await run_sweep("00_baseline_bf16", workload="balanced_chat")
 await run_sweep("00_baseline_bf16", workload="mixed_long_prefill")
 await run_sweep("00_baseline_bf16", workload="shared_prefix_rag")
-if vram_gb >= 70:
+if vram_gb >= 35:
     await run_sweep("00_baseline_bf16", workload="compute_kv_stress")
 report_credit_usage("After Step 0 Baseline")
 """
@@ -1111,8 +1139,8 @@ report_credit_usage("After Step 0 Baseline")
             """
 ## Module 3 — Experiment 2: KV Headroom + Chunked Prefill (`02_chunked_prefill`)
 
-Adds `--gpu-memory-utilization=0.92`, `--max-num-seqs=256`, and `--enable-chunked-prefill --max-num-batched-tokens=8192`.
-To save credits, we run only `mixed_long_prefill` here — the exact workload that isolates the P99 ITL win!
+Adds `--gpu-memory-utilization=0.92`, `--max-num-seqs=256`, and `--enable-chunked-prefill --max-num-batched-tokens={CHUNKED_BATCH_TOKENS}`.
+We run `mixed_long_prefill` here — the exact workload that isolates the P99 ITL win!
 """
         )
     )
@@ -1130,7 +1158,7 @@ server.start(
         f"--max-model-len={MAX_MODEL_LEN}",
         "--max-num-seqs=256",
         "--enable-chunked-prefill",
-        "--max-num-batched-tokens=1024",
+        f"--max-num-batched-tokens={CHUNKED_BATCH_TOKENS}",
         "--no-enable-prefix-caching",
     ],
 )
@@ -1167,7 +1195,7 @@ server.start(
         f"--max-model-len={MAX_MODEL_LEN}",
         "--max-num-seqs=256",
         "--enable-chunked-prefill",
-        "--max-num-batched-tokens=1024",
+        f"--max-num-batched-tokens={CHUNKED_BATCH_TOKENS}",
         "--enable-prefix-caching",
     ],
 )
@@ -1187,7 +1215,7 @@ report_credit_usage("After Step 3 Prefix Caching")
 ## Module 5 — Experiment 5: FP8 Weights + FP8 KV Cache (`05_fp8_weights_and_kv`)
 
 Runs automatically on **H100 (SM90)** or **L4 (SM89)**! Re-runs the full E2E correctness guardrail to verify FP8 preserves math & JSON fidelity.
-*(On A100 SM80, this cell cleanly skips FP8 without burning GPU time.)*
+*(On A100 SM80 or T4 SM75, this cell cleanly skips FP8 without burning GPU time.)*
 """
         )
     )
@@ -1211,7 +1239,7 @@ else:
             f"--max-model-len={MAX_MODEL_LEN}",
             "--max-num-seqs=512",
             "--enable-chunked-prefill",
-            "--max-num-batched-tokens=1024",
+            f"--max-num-batched-tokens={FP8_BATCH_TOKENS}",
             "--enable-prefix-caching",
         ],
     )
@@ -1222,7 +1250,7 @@ else:
     await run_sweep("05_fp8_weights_and_kv", workload="balanced_chat")
     await run_sweep("05_fp8_weights_and_kv", workload="mixed_long_prefill")
     await run_sweep("05_fp8_weights_and_kv", workload="shared_prefix_rag")
-    if vram_gb >= 70:
+    if vram_gb >= 35:
         await run_sweep("05_fp8_weights_and_kv", workload="compute_kv_stress")
     report_credit_usage("After Step 5 FP8")
 """
@@ -1280,7 +1308,11 @@ for rep in sorted(ALL_REPORTS, key=lambda r: (r["experiment"], r["workload"])):
 model_params_b = 14.77 if "14B" in MODEL_ID else (3.09 if "3B" in MODEL_ID else (7.62 if "7B" in MODEL_ID else 8.03))
 weight_gb_bf16 = model_params_b * 2.0
 bw_tb_s = guard.spec.hbm_bw_tb_s
-peak_bf16_tflops = 989.0 if "H100" in gpu_name.upper() else (312.0 if "A100" in gpu_name.upper() else 121.0)
+peak_bf16_tflops = (
+    989.0 if "H100" in gpu_name.upper()
+    else (312.0 if "A100" in gpu_name.upper()
+          else (121.0 if "L4" in gpu_name.upper() else 65.0))
+)
 peak_fp8_tflops = 1979.0 if "H100" in gpu_name.upper() else (242.0 if "L4" in gpu_name.upper() else peak_bf16_tflops)
 
 md_lines = [

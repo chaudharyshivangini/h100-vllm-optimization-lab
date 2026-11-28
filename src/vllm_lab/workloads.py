@@ -28,14 +28,14 @@ SHARED_SYSTEM_DOCS = (
         f"Hopper FP8 Tensor Cores with 1979 TFLOPS dense throughput, and 900 GB/s NVLink 4.0 "
         f"interconnects. PagedAttention partitions KV cache into fixed-size blocks to eliminate "
         f"internal fragmentation and support copy-on-write prefix sharing across concurrent sequences."
-        for i in range(1, 45)
+        for i in range(1, 28)
     )
 )
 
 LONG_CONTEXT_FILLER = "\n".join(
     f"Log line {i:04d}: cluster=h100-prod-us-west node=gpu-{i%8} step={i*10} "
     f"kv_cache_blocks_used={120 + (i % 50)} prefill_tokens={512 + (i % 256)} status=OK"
-    for i in range(1, 95)
+    for i in range(1, 65)
 )
 
 
@@ -121,6 +121,26 @@ def build_workload(workload_name: str, num_requests: int, max_tokens: int = 128)
                 )
         return samples
 
+    if workload_name == "compute_kv_stress":
+        for i in range(num_requests):
+            unique_logs = "\n".join(
+                f"Req={i:04d} Line={j:03d} gpu=h100-sxm5 sm_clock=1980MHz hbm3_bw=3350GBs "
+                f"kv_block={((i * 37 + j * 13) % 4096):04d} batch_tokens={2048 + ((i + j) % 512)} ok=true"
+                for j in range(1, 55)
+            )
+            samples.append(
+                PromptSample(
+                    request_id=f"stress-{i:04d}",
+                    messages=[
+                        {"role": "system", "content": "Analyze GPU telemetry and summarize bottlenecks concisely."},
+                        {"role": "user", "content": f"Telemetry dump #{i}:\n{unique_logs}\nGive a 3-point summary."},
+                    ],
+                    max_tokens=max_tokens,
+                    tag="compute_kv_stress",
+                )
+            )
+        return samples
+
     raise ValueError(
-        f"Unknown workload '{workload_name}'. Choose from: balanced_chat, shared_prefix_rag, mixed_long_prefill"
+        f"Unknown workload '{workload_name}'. Choose from: balanced_chat, shared_prefix_rag, mixed_long_prefill, compute_kv_stress"
     )

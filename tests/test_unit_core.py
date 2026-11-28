@@ -37,16 +37,42 @@ def test_prometheus_parser_handles_vllm_gauges_and_labels() -> None:
     assert parsed["vllm:prefix_cache_hits_total"] == 120.0
 
 
-@pytest.mark.parametrize("workload", ["balanced_chat", "shared_prefix_rag", "mixed_long_prefill"])
+@pytest.mark.parametrize("workload", ["balanced_chat", "shared_prefix_rag", "mixed_long_prefill", "compute_kv_stress"])
 def test_workloads_generate_expected_shapes(workload: str) -> None:
     samples = build_workload(workload, num_requests=8, max_tokens=64)
     assert len(samples) == 8
     assert all(len(s.messages) >= 2 for s in samples)
+    max_words = max(len(" ".join(m["content"] for m in s.messages).split()) for s in samples)
+    # Conservative tokenizer upper bound (1.6 tok/word) must stay well under 4096 & 8192 max_model_len!
+    assert int(max_words * 1.6) + 96 < 3800, f"{workload} prompt too long ({max_words} words)"
     if workload == "shared_prefix_rag":
         # All requests share an identical long system prompt to test APC
         sys_prompts = {s.messages[0]["content"] for s in samples}
         assert len(sys_prompts) == 1
         assert len(next(iter(sys_prompts)).split()) > 200
+
+
+def test_colab_notebook_multi_sku_invariants() -> None:
+    """Verify generated Colab notebook contains cross-hardware safety guards for T4, L4, A100-40/80GB, and H100."""
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "H100_vLLM_Optimization_Lab.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    all_code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
+    # 1. CreditGuard never blocks active sweeps by default
+    assert "HARD_BLOCK_EXPERIMENTS = False" in all_code
+    assert "guard.mark_busy(True)" in all_code
+    # 2. Never hard-force FLASH_ATTN (breaks T4 SM75 and can conflict with FP8 KV cache on SM89/SM90)
+    assert 'os.environ.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")' not in all_code
+    assert 'os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")' in all_code
+    assert 'if any("kv-cache-dtype=fp8"' in all_code
+    # 3. 4-tier VRAM ladder covers H100/A100-80GB, A100-40GB, L4-24GB, and T4-16GB
+    assert "elif vram_gb >= 35:" in all_code
+    assert "CHUNKED_BATCH_TOKENS = 2048" in all_code
+    assert "FP8_BATCH_TOKENS = 4096" in all_code
+    assert "CHUNKED_BATCH_TOKENS = 1024" in all_code
+    # 4. Sequential prefix priming before concurrent sweep (clean APC hit rate)
+    assert "await stream_chat_completion(client, BASE_URL, model, ws[0].request_id" in all_code
+    # 5. T4 peak FLOPS (65.0) handled accurately
+    assert "else 65.0" in all_code
 
 
 def test_credit_guard_blocks_overspend_and_recommends_l4() -> None:

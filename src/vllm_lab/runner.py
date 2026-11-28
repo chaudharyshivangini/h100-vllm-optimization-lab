@@ -216,7 +216,7 @@ def main() -> None:
     parser.add_argument(
         "--workload",
         default="balanced_chat",
-        choices=["balanced_chat", "shared_prefix_rag", "mixed_long_prefill"],
+        choices=["balanced_chat", "shared_prefix_rag", "mixed_long_prefill", "compute_kv_stress"],
         help="Workload profile to benchmark",
     )
     parser.add_argument("--concurrencies", default="1,8,32", help="Comma-separated concurrency levels")
