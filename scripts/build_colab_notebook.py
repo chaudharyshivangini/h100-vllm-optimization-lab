@@ -109,17 +109,17 @@ Run this cell first. It:
     cells.append(
         code_cell(
             """
-import os, shutil, subprocess, time, torch, platform
+import os, shutil, subprocess, threading, time, torch, platform
 from dataclasses import dataclass, field
 from typing import Any
 
-# === YOUR COLAB CREDIT LIMIT CONTROLS ===
-STARTING_COMPUTE_UNITS = None  # Optional: e.g. 95.0 (from Colab top-right RAM/Disk -> Resources pane)
-COLAB_CU_PER_HR = None         # Optional: override hourly burn rate if shown in Resources pane
-HEAVY_H100_ROOFLINE = True     # True = on 80GB H100/A100, runs 14B model up to C=128 to saturate HBM3, Compute & KV Cache!
-CREDIT_SAVER_MODE = True       # Applies on smaller GPUs (L4/T4); on 80GB H100, HEAVY_H100_ROOFLINE auto-engages
-MAX_SESSION_CU = 5.0           # HARD STOP: auto-blocks new experiments if this session exceeds 5.0 CU
-MIN_RESERVE_CU = 15.0          # HARD RESERVE: auto-blocks if account balance would drop below 15.0 CU
+# === IDLE-ONLY CREDIT GUARD CONTROLS (NEVER impacts or shrinks running sweeps!) ===
+STARTING_COMPUTE_UNITS = None   # Optional: e.g. 95.0 (from Colab top-right RAM/Disk -> Resources pane)
+COLAB_CU_PER_HR = None          # Optional: override hourly burn rate if shown in Resources pane
+HARD_BLOCK_EXPERIMENTS = False  # False = NEVER block/abort active sweeps (monitor & idle-disconnect ONLY!)
+IDLE_DISCONNECT_MINUTES = 10    # Auto-release GPU ONLY if idle (no sweep running + SM < 5%) for 10 min
+MAX_SESSION_CU = 6.0            # Soft warning threshold (only hard-blocks if HARD_BLOCK_EXPERIMENTS=True)
+MIN_RESERVE_CU = 15.0           # Soft reserve warning threshold
 
 assert torch.cuda.is_available(), "No GPU detected! Go to Runtime -> Change runtime type -> Select L4, A100, or H100."
 
@@ -156,10 +156,17 @@ class CreditGuard:
     gpu_name: str
     starting_cu: float | None = None
     cu_per_hr_override: float | None = None
-    max_session_cu: float = 3.0
+    max_session_cu: float = 6.0
     min_reserve_cu: float = 15.0
+    hard_block: bool = False
     warn_at_pct: float = 0.75
     start_ts: float = field(default_factory=time.monotonic)
+    is_busy: bool = False
+    last_active_ts: float = field(default_factory=time.monotonic)
+
+    def mark_busy(self, busy: bool) -> None:
+        self.is_busy = busy
+        self.last_active_ts = time.monotonic()
 
     @property
     def spec(self) -> GpuSpec:
@@ -200,11 +207,9 @@ class CreditGuard:
     def status(self, stage: str = "") -> str:
         tag = f"[{stage}] " if stage else ""
         acct = f" | Account Left: ~{self.remaining_account_cu:.2f} CU" if self.remaining_account_cu is not None else ""
-        sm = self._gpu_sm_util()
-        idle = f" | [IDLE ALERT: SM={sm:.0f}% — disconnect if done!]" if (sm is not None and sm < 5.0 and self.elapsed_min > 2.0) else ""
         return (
             f"[CreditGuard] {tag}{self.spec.sku} ({self.cu_per_hr:.2f} CU/hr) | "
-            f"Elapsed={self.elapsed_min:.1f}m | Session={self.session_cu_used:.2f}/{self.max_session_cu:.2f} CU{acct}{idle}"
+            f"Elapsed={self.elapsed_min:.1f}m | Session={self.session_cu_used:.2f} CU{acct}"
         )
 
     def check_before_experiment(self, experiment: str, est_minutes: float = 2.0) -> None:
@@ -212,18 +217,43 @@ class CreditGuard:
         proj_session = self.session_cu_used + proj_cost
         print(self.status(f"Pre-check: {experiment}"))
         if proj_session > self.max_session_cu:
-            raise CreditBudgetExceeded(
-                f"BLOCKED '{experiment}': projected spend ({proj_session:.2f} CU) > MAX_SESSION_CU ({self.max_session_cu:.2f} CU). "
-                "Stop server & disconnect runtime to protect credits (or raise MAX_SESSION_CU)."
-            )
+            msg = f"Projected session spend ({proj_session:.2f} CU) exceeds soft budget ({self.max_session_cu:.2f} CU)."
+            if self.hard_block:
+                raise CreditBudgetExceeded(f"BLOCKED '{experiment}': {msg}")
+            print(f"[CreditGuard INFO] {msg} (Continuing sweep — HARD_BLOCK_EXPERIMENTS=False)")
         if self.remaining_account_cu is not None and (self.remaining_account_cu - proj_cost) < self.min_reserve_cu:
-            raise CreditBudgetExceeded(
-                f"BLOCKED '{experiment}': balance would drop below MIN_RESERVE_CU ({self.min_reserve_cu:.2f} CU)."
-            )
-        if self.session_cu_used >= self.max_session_cu * self.warn_at_pct:
-            print(f"[CreditGuard WARN] {self.session_cu_used / self.max_session_cu * 100:.0f}% of MAX_SESSION_CU used!")
+            msg = f"Projected balance would drop below MIN_RESERVE_CU ({self.min_reserve_cu:.2f} CU)."
+            if self.hard_block:
+                raise CreditBudgetExceeded(f"BLOCKED '{experiment}': {msg}")
+            print(f"[CreditGuard WARN] {msg} (Continuing sweep — HARD_BLOCK_EXPERIMENTS=False)")
 
-    def print_hardware_optimizer(self, need_fp8: bool = True, model_params_b: float = 3.0) -> None:
+    def start_idle_watchdog(self, idle_minutes: float = 10.0) -> None:
+        # Background daemon: NEVER touches active sweeps (is_busy=True).
+        # Releases Colab GPU ONLY if forgotten idle (SM < 5%) for idle_minutes straight.
+        def _watch() -> None:
+            while True:
+                time.sleep(30.0)
+                if self.is_busy:
+                    self.last_active_ts = time.monotonic()
+                    continue
+                sm = self._gpu_sm_util()
+                if sm is not None and sm >= 5.0:
+                    self.last_active_ts = time.monotonic()
+                    continue
+                idle_m = (time.monotonic() - self.last_active_ts) / 60.0
+                if idle_m >= idle_minutes:
+                    print(f"\\n[IdleWatchdog] GPU idle for {idle_m:.1f}m (SM < 5%, no sweep active) -> releasing runtime to save credits!")
+                    subprocess.run(["pkill", "-f", "vllm.entrypoints"], stderr=subprocess.DEVNULL)
+                    try:
+                        from google.colab import runtime
+                        runtime.unassign()
+                    except Exception:
+                        pass
+                    return
+        t = threading.Thread(target=_watch, daemon=True)
+        t.start()
+
+    def print_hardware_optimizer(self, need_fp8: bool = True, model_params_b: float = 14.0) -> None:
         print("\\n=== Colab Hardware & Credit Optimizer ===")
         print(f"{'GPU':6s} | {'VRAM':6s} | {'FP8':5s} | {'Rate (CU/hr)':12s} | {'Hrs Left':10s} | Recommendation")
         print("-" * 86)
@@ -235,9 +265,11 @@ class CreditGuard:
             if cheapest and s.sku == cheapest.sku:
                 rec = "BEST CREDIT VALUE (all steps + FP8!)"
             elif s.sku == "H100":
-                rec = "Save for final 5-min production benchmark"
+                rec = "Flagship Hopper (14B Heavy Roofline + 2x FP8)"
             elif s.vram_gb < min_vram:
                 rec = f"Too small (<{min_vram}GB)"
+            elif not s.supports_bf16:
+                rec = "Cheapest (FP16 only; no BF16/FP8)"
             elif need_fp8 and not s.supports_fp8:
                 rec = "Great for BF16 Steps 0-3 (no native FP8)"
             else:
@@ -251,7 +283,9 @@ guard = CreditGuard(
     cu_per_hr_override=COLAB_CU_PER_HR,
     max_session_cu=MAX_SESSION_CU,
     min_reserve_cu=MIN_RESERVE_CU,
+    hard_block=HARD_BLOCK_EXPERIMENTS,
 )
+guard.start_idle_watchdog(idle_minutes=IDLE_DISCONNECT_MINUTES)
 
 def report_credit_usage(stage: str = "") -> None:
     print(guard.status(stage))
@@ -259,9 +293,10 @@ def report_credit_usage(stage: str = "") -> None:
 SUPPORTS_BF16 = (cc_major, cc_minor) >= (8, 0)
 SUPPORTS_FP8 = (cc_major, cc_minor) >= (8, 9)  # L4 (SM89) & H100 (SM90)
 
+# Sweep sizing is driven purely by GPU VRAM capacity (never throttled by CreditGuard!)
 BASELINE_DTYPE = "bfloat16" if SUPPORTS_BF16 else "half"
-if HEAVY_H100_ROOFLINE and vram_gb >= 70:
-    # Heavy H100/A100 Roofline Profile: Qwen2.5-14B (~29.5 GB BF16, ~14.8 GB FP8)
+if vram_gb >= 70:
+    # Full Heavy H100/A100-80GB Roofline Profile: Qwen2.5-14B (~29.5 GB BF16, ~14.8 GB FP8)
     # Pushes HBM3 bandwidth (MBU), Hopper Tensor Cores (MFU), and KV Cache saturation!
     MODEL_ID = "Qwen/Qwen2.5-14B-Instruct"
     MAX_MODEL_LEN = 8192
@@ -269,33 +304,32 @@ if HEAVY_H100_ROOFLINE and vram_gb >= 70:
     SWEEP_REQS = 32
     SWEEP_MAX_TOKENS = 96
     SWEEP_WARMUP = 2
-elif CREDIT_SAVER_MODE or vram_gb < 22:
+elif vram_gb >= 20:
+    # Full L4-24GB Profile: Qwen2.5-3B (~6.2 GB BF16, ~3.1 GB FP8) with 8192 ctx
     MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
     MAX_MODEL_LEN = 8192
-    SWEEP_CONCURRENCIES = (1, 8, 24)
-    SWEEP_REQS = 16
-    SWEEP_MAX_TOKENS = 64
-    SWEEP_WARMUP = 2
-else:
-    MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
-    MAX_MODEL_LEN = 8192 if vram_gb >= 40 else 4096
     SWEEP_CONCURRENCIES = (1, 8, 32)
     SWEEP_REQS = 24
     SWEEP_MAX_TOKENS = 96
-    SWEEP_WARMUP = 3
+    SWEEP_WARMUP = 2
+else:
+    MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
+    MAX_MODEL_LEN = 4096
+    SWEEP_CONCURRENCIES = (1, 8, 16)
+    SWEEP_REQS = 16
+    SWEEP_MAX_TOKENS = 64
+    SWEEP_WARMUP = 2
 
-# Speedups that directly save GPU credits:
-# 1. Multi-Gbps Rust Hugging Face downloader
+# Speedups that reduce cold-boot idle waste without affecting benchmark results:
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-# 2. Skip 3-4 min cold FlashInfer attention + sampler JIT compilation on first boot!
 os.environ.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
 os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 
 print("=" * 72)
 print(f"Python: {platform.python_version()} | PyTorch: {torch.__version__} | CUDA: {torch.version.cuda}")
 print(f"GPU:    {gpu_name} | Compute Capability: SM{cc_major}{cc_minor} | VRAM: {vram_gb:.1f} GB")
-print(f"Mode:   CREDIT_SAVER_MODE={CREDIT_SAVER_MODE} -> MODEL={MODEL_ID}")
-print(f"Sweep:  C={SWEEP_CONCURRENCIES}, reqs/level={SWEEP_REQS}, max_tokens={SWEEP_MAX_TOKENS}")
+print(f"Profile: MODEL={MODEL_ID} | MAX_MODEL_LEN={MAX_MODEL_LEN}")
+print(f"Sweep:  C={SWEEP_CONCURRENCIES}, max_tokens={SWEEP_MAX_TOKENS} | Idle Watchdog={IDLE_DISCONNECT_MINUTES}m (HARD_BLOCK={HARD_BLOCK_EXPERIMENTS})")
 print("=" * 72)
 
 guard.print_hardware_optimizer(need_fp8=True, model_params_b=14.0 if "14B" in MODEL_ID else (3.0 if "3B" in MODEL_ID else 7.0))
@@ -438,8 +472,9 @@ class VLLMServerManager:
         time.sleep(2.0)
 
     def start(self, experiment: str, model: str, vllm_args: list[str], timeout_s: int = 360) -> None:
-        # Hard credit-limit gate: blocks launch if session cap or account reserve would be breached
+        # Mark busy so IdleWatchdog NEVER fires during startup or sweeps
         if "guard" in globals():
+            guard.mark_busy(True)
             guard.check_before_experiment(experiment, est_minutes=2.0)
         self.stop()
         self.current_experiment = experiment
@@ -932,6 +967,9 @@ async def run_sweep(
     warmup: int | None = None,
     slos: dict[str, float] = DEFAULT_SLOS,
 ) -> dict[str, Any]:
+    # Mark busy for the entire sweep so IdleWatchdog NEVER interferes with active benchmarks
+    if "guard" in globals():
+        guard.mark_busy(True)
     concurrencies = concurrencies or SWEEP_CONCURRENCIES
     requests_per_level = requests_per_level or SWEEP_REQS
     max_tokens = max_tokens or SWEEP_MAX_TOKENS
@@ -1092,7 +1130,7 @@ server.start(
         f"--max-model-len={MAX_MODEL_LEN}",
         "--max-num-seqs=256",
         "--enable-chunked-prefill",
-        "--max-num-batched-tokens=8192",
+        "--max-num-batched-tokens=1024",
         "--no-enable-prefix-caching",
     ],
 )
@@ -1129,7 +1167,7 @@ server.start(
         f"--max-model-len={MAX_MODEL_LEN}",
         "--max-num-seqs=256",
         "--enable-chunked-prefill",
-        "--max-num-batched-tokens=8192",
+        "--max-num-batched-tokens=1024",
         "--enable-prefix-caching",
     ],
 )
@@ -1173,7 +1211,7 @@ else:
             f"--max-model-len={MAX_MODEL_LEN}",
             "--max-num-seqs=512",
             "--enable-chunked-prefill",
-            "--max-num-batched-tokens=8192",
+            "--max-num-batched-tokens=1024",
             "--enable-prefix-caching",
         ],
     )
@@ -1212,6 +1250,7 @@ Stops `vllm serve` immediately to free GPU memory, then computes:
         code_cell(
             """
 server.stop()
+guard.mark_busy(False)
 report_credit_usage("Benchmarks Finished — Server Stopped")
 
 from IPython.display import Markdown, display
