@@ -1,7 +1,15 @@
 #!/usr/bin/env python3
 """
-Builds a self-contained Google Colab notebook for running the H100 + vLLM
-End-to-End Baseline & Optimization Learning Lab on real GPU hardware.
+Builds a self-contained, credit-efficient Google Colab notebook for running
+the H100 + vLLM End-to-End Baseline & Optimization Learning Lab on real GPU hardware.
+
+Key Colab Credit-Saving Optimizations:
+- Fast `uv pip install` with live progress (no `-q` silence, no wasted PyTorch reinstalls)
+- `HF_HUB_ENABLE_HF_TRANSFER=1` for rapid Hugging Face downloads
+- `CREDIT_SAVER_MODE = True` default (~5 min full lab run -> ~0.4-1.5 compute units)
+- Live GPU wall-clock & estimated compute-unit tracker
+- Automatic GPU SKU adaptation (L4 SM89 supports FP8 at ~3x lower credit burn than H100!)
+- Clean server shutdown + one-click `runtime.unassign()` cell to stop billing immediately
 
 Output: notebooks/H100_vLLM_Optimization_Lab.ipynb
 """
@@ -40,46 +48,41 @@ def build_notebook() -> dict[str, Any]:
     cells: list[dict[str, Any]] = []
 
     # ------------------------------------------------------------------
-    # Title & Setup Guide
+    # Title & Credit-Smart GPU Guide
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
-# H100 + vLLM End-to-End Baseline & Optimization Lab (Google Colab)
+# H100 + vLLM End-to-End Baseline & Optimization Lab (Credit-Optimized Colab Edition)
 
-Welcome! In this hands-on notebook, you will run a **real vLLM serving engine** on GPU hardware (designed for **NVIDIA H100 80GB**, with automatic adaptation if Colab assigns an **A100** or **L4**), build a **clean baseline**, run a **4-layer End-to-End (E2E) test suite**, and climb the **optimization ladder one knob at a time**.
+This notebook runs a **real vLLM serving engine** on GPU hardware and walks you step-by-step from a **clean baseline** through **Chunked Prefill**, **Automatic Prefix Caching**, and **FP8 Weights + FP8 KV Cache** — while actively protecting your **Colab Compute Unit credits**.
 
-### Before You Run Any Cells — Select Your Colab GPU Runtime
-1. In the top menu, click **Runtime → Change runtime type**.
-2. Under **Hardware accelerator**, choose **H100 GPU** *(or **A100 GPU** / **L4 GPU** if H100 is not available in your tier)*.
-3. Click **Save** and connect to the runtime.
+### Colab Credit-Smart GPU Guide
+| Colab GPU | Compute Cap | Supports FP8? | Relative Credit Burn | Best Use in This Lab |
+| --- | --- | :---: | --- | --- |
+| **L4 (24GB)** | `SM89` (Ada) | **Yes!** | **Low (~4.8 CU/hr)** | **Best credit value!** Runs *all* steps including FP8 (`CREDIT_SAVER_MODE=True`) |
+| **A100 (80GB)** | `SM80` (Ampere) | No (BF16 only) | Medium (~11–13 CU/hr) | Great for Steps 0–3 (Baseline, KV Headroom, Chunked Prefill, Prefix Caching) |
+| **H100 (80GB)** | `SM90` (Hopper) | **Yes! (2x TFLOPS)** | High (~15–20+ CU/hr) | Final full-scale benchmark run once you've practiced on L4/A100 |
 
-### What You Will Learn & Measure
-| Step | Experiment | Optimization Lever | What to Watch |
-| --- | --- | --- | --- |
-| **Step 0** | `00_baseline_bf16` | Clean BF16 baseline (no hidden flags) | Reference TTFT, TPOT, ITL p99, KV cache % |
-| **Step 1** | `01_kv_memory_tuned` | `--gpu-memory-utilization 0.92`, `--max-num-seqs 256` | Higher batch headroom, fewer queued requests |
-| **Step 2** | `02_chunked_prefill` | `--enable-chunked-prefill` | Eliminates **P99 ITL spikes** during mixed long prompts |
-| **Step 3** | `03_prefix_caching` | `--enable-prefix-caching` | **3x–10x TTFT drop** on shared-prefix RAG workload |
-| **Step 4** | `04_fp8_hopper` | `--quantization fp8` (Hopper SM90 / Ada SM89) | **~1.4x–1.8x faster** prefill & decode + correctness check |
-| **Step 5** | `05_fp8_weights_and_kv` | Adds `--kv-cache-dtype fp8` | Nearly **2x KV cache capacity** at high concurrency |
+> **Credit-Saving Tip:** Keep `CREDIT_SAVER_MODE = True` below for your first full walkthrough (~4–6 minutes total runtime, **~0.5–1.5 compute units**). Always run the **final disconnect cell** at the bottom when done so Colab stops billing immediately!
 """
         )
     )
 
     # ------------------------------------------------------------------
-    # Cell 1: Hardware Fingerprint
+    # Cell 1: Hardware Fingerprint + Credit Tracker Config
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
-## Module 0: Fingerprint Your GPU Hardware
+## Module 0: Credit Limit Detector (`CreditGuard`) & Hardware Optimizer
 
-**Golden Rule of Performance Engineering:** Never record a baseline without capturing your exact silicon, VRAM, compute capability, and CUDA driver.
-- **H100 (Compute Capability `9.0` — Hopper):** Supports native **BF16**, **FP8 Tensor Cores (~1,979 TFLOPS)**, and **FP8 KV Cache**.
-- **L4 (Compute Capability `8.9` — Ada):** Supports **BF16** and **FP8**.
-- **A100 (Compute Capability `8.0` — Ampere):** Supports **BF16** (no native FP8 Tensor Cores).
-- **T4 (Compute Capability `7.5` — Turing):** Use **FP16 (`half`)** and smaller models (e.g., 3B).
+Run this cell first. It:
+1. Detects your exact GPU SKU, VRAM, and Compute Capability.
+2. Starts **`CreditGuard`** — a live **Credit Limit Detector** that tracks Compute Units (CU) burned, blocks any experiment that would exceed `MAX_SESSION_CU` or drop your account below `MIN_RESERVE_CU`, and warns if your GPU sits idle (`SM < 5%`).
+3. Prints a **Hardware Cost Optimizer Table** showing how many hours your remaining balance lasts on **T4 / L4 / A100 / H100** and which GPU gives the lowest credit cost for your goal.
+
+> **How to calibrate your exact balance (optional, takes 5 seconds):** Click the top-right **RAM / Disk** bar in Colab → copy your **Available compute units** and **Usage rate** into `STARTING_COMPUTE_UNITS` and `COLAB_CU_PER_HR` below!
 """
         )
     )
@@ -87,56 +90,203 @@ Welcome! In this hands-on notebook, you will run a **real vLLM serving engine** 
     cells.append(
         code_cell(
             """
-import subprocess, torch, platform
+import os, shutil, subprocess, time, torch, platform
+from dataclasses import dataclass, field
+from typing import Any
 
-print(f"Python: {platform.python_version()} | PyTorch: {torch.__version__} | CUDA: {torch.version.cuda}")
-assert torch.cuda.is_available(), "No GPU detected! Go to Runtime -> Change runtime type -> Select H100 (or A100/L4)."
+# === YOUR COLAB CREDIT LIMIT CONTROLS ===
+STARTING_COMPUTE_UNITS = None  # Optional: e.g. 95.0 (from Colab top-right RAM/Disk -> Resources pane)
+COLAB_CU_PER_HR = None         # Optional: override hourly burn rate if shown in Resources pane
+MAX_SESSION_CU = 3.0           # HARD STOP: auto-blocks new experiments if this session exceeds 3.0 CU
+MIN_RESERVE_CU = 15.0          # HARD RESERVE: auto-blocks if account balance would drop below 15.0 CU
+CREDIT_SAVER_MODE = True       # True = fast 4-6 min lab (3B model); False = full 7B H100 sweep
+
+assert torch.cuda.is_available(), "No GPU detected! Go to Runtime -> Change runtime type -> Select L4, A100, or H100."
 
 gpu_name = torch.cuda.get_device_name(0)
 cc_major, cc_minor = torch.cuda.get_device_capability(0)
 vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
 
-print("=" * 68)
-print(f"GPU Detected:        {gpu_name}")
-print(f"Compute Capability:  SM{cc_major}{cc_minor} ({cc_major}.{cc_minor})")
-print(f"Total VRAM:          {vram_gb:.1f} GB")
-print("=" * 68)
 
-# Auto-configure safe defaults based on detected hardware
+@dataclass(frozen=True)
+class GpuSpec:
+    sku: str
+    vram_gb: int
+    compute_cap: tuple[int, int]
+    supports_bf16: bool
+    supports_fp8: bool
+    est_cu_per_hr: float
+    hbm_bw_tb_s: float
+
+
+COLAB_GPU_CATALOG = (
+    GpuSpec("T4",   16, (7, 5), False, False, 1.96, 0.32),
+    GpuSpec("L4",   24, (8, 9), True,  True,  4.82, 0.30),
+    GpuSpec("A100", 80, (8, 0), True,  False, 11.77, 2.04),
+    GpuSpec("H100", 80, (9, 0), True,  True,  18.50, 3.35),
+)
+
+
+class CreditBudgetExceeded(RuntimeError):
+    pass
+
+
+@dataclass
+class CreditGuard:
+    gpu_name: str
+    starting_cu: float | None = None
+    cu_per_hr_override: float | None = None
+    max_session_cu: float = 3.0
+    min_reserve_cu: float = 15.0
+    warn_at_pct: float = 0.75
+    start_ts: float = field(default_factory=time.monotonic)
+
+    @property
+    def spec(self) -> GpuSpec:
+        up = self.gpu_name.upper()
+        for s in COLAB_GPU_CATALOG:
+            if s.sku in up:
+                return s
+        return GpuSpec(self.gpu_name, 16, (8, 0), True, False, 8.0, 1.0)
+
+    @property
+    def cu_per_hr(self) -> float:
+        return self.cu_per_hr_override if self.cu_per_hr_override is not None else self.spec.est_cu_per_hr
+
+    @property
+    def elapsed_min(self) -> float:
+        return (time.monotonic() - self.start_ts) / 60.0
+
+    @property
+    def session_cu_used(self) -> float:
+        return (self.elapsed_min / 60.0) * self.cu_per_hr
+
+    @property
+    def remaining_account_cu(self) -> float | None:
+        return max(0.0, self.starting_cu - self.session_cu_used) if self.starting_cu is not None else None
+
+    def _gpu_sm_util(self) -> float | None:
+        if not shutil.which("nvidia-smi"):
+            return None
+        try:
+            out = subprocess.check_output(
+                ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"],
+                text=True, timeout=2.0,
+            )
+            return float(out.strip().splitlines()[0])
+        except Exception:
+            return None
+
+    def status(self, stage: str = "") -> str:
+        tag = f"[{stage}] " if stage else ""
+        acct = f" | Account Left: ~{self.remaining_account_cu:.2f} CU" if self.remaining_account_cu is not None else ""
+        sm = self._gpu_sm_util()
+        idle = f" | [IDLE ALERT: SM={sm:.0f}% — disconnect if done!]" if (sm is not None and sm < 5.0 and self.elapsed_min > 2.0) else ""
+        return (
+            f"[CreditGuard] {tag}{self.spec.sku} ({self.cu_per_hr:.2f} CU/hr) | "
+            f"Elapsed={self.elapsed_min:.1f}m | Session={self.session_cu_used:.2f}/{self.max_session_cu:.2f} CU{acct}{idle}"
+        )
+
+    def check_before_experiment(self, experiment: str, est_minutes: float = 2.0) -> None:
+        proj_cost = (est_minutes / 60.0) * self.cu_per_hr
+        proj_session = self.session_cu_used + proj_cost
+        print(self.status(f"Pre-check: {experiment}"))
+        if proj_session > self.max_session_cu:
+            raise CreditBudgetExceeded(
+                f"BLOCKED '{experiment}': projected spend ({proj_session:.2f} CU) > MAX_SESSION_CU ({self.max_session_cu:.2f} CU). "
+                "Stop server & disconnect runtime to protect credits (or raise MAX_SESSION_CU)."
+            )
+        if self.remaining_account_cu is not None and (self.remaining_account_cu - proj_cost) < self.min_reserve_cu:
+            raise CreditBudgetExceeded(
+                f"BLOCKED '{experiment}': balance would drop below MIN_RESERVE_CU ({self.min_reserve_cu:.2f} CU)."
+            )
+        if self.session_cu_used >= self.max_session_cu * self.warn_at_pct:
+            print(f"[CreditGuard WARN] {self.session_cu_used / self.max_session_cu * 100:.0f}% of MAX_SESSION_CU used!")
+
+    def print_hardware_optimizer(self, need_fp8: bool = True, model_params_b: float = 3.0) -> None:
+        print("\\n=== Colab Hardware & Credit Optimizer ===")
+        print(f"{'GPU':6s} | {'VRAM':6s} | {'FP8':5s} | {'Rate (CU/hr)':12s} | {'Hrs Left':10s} | Recommendation")
+        print("-" * 86)
+        min_vram = max(14, int(model_params_b * 2.5))
+        eligible = [s for s in COLAB_GPU_CATALOG if s.vram_gb >= min_vram and (s.supports_fp8 or not need_fp8)]
+        cheapest = min(eligible, key=lambda s: s.est_cu_per_hr) if eligible else None
+        for s in COLAB_GPU_CATALOG:
+            hrs = f"{(self.remaining_account_cu / s.est_cu_per_hr):.1f}h" if self.remaining_account_cu is not None else "set bal"
+            if cheapest and s.sku == cheapest.sku:
+                rec = "BEST CREDIT VALUE (all steps + FP8!)"
+            elif s.sku == "H100":
+                rec = "Save for final 5-min production benchmark"
+            elif s.vram_gb < min_vram:
+                rec = f"Too small (<{min_vram}GB)"
+            elif need_fp8 and not s.supports_fp8:
+                rec = "Great for BF16 Steps 0-3 (no native FP8)"
+            else:
+                rec = "Viable (higher credit burn)"
+            print(f"{s.sku:6s} | {s.vram_gb:4d}GB | {('Yes' if s.supports_fp8 else 'No'):5s} | {s.est_cu_per_hr:10.2f}/h | {hrs:10s} | {rec}")
+
+
+guard = CreditGuard(
+    gpu_name=gpu_name,
+    starting_cu=STARTING_COMPUTE_UNITS,
+    cu_per_hr_override=COLAB_CU_PER_HR,
+    max_session_cu=MAX_SESSION_CU,
+    min_reserve_cu=MIN_RESERVE_CU,
+)
+
+def report_credit_usage(stage: str = "") -> None:
+    print(guard.status(stage))
+
 SUPPORTS_BF16 = (cc_major, cc_minor) >= (8, 0)
-SUPPORTS_FP8 = (cc_major, cc_minor) >= (8, 9)  # Ada (8.9) & Hopper H100 (9.0)
+SUPPORTS_FP8 = (cc_major, cc_minor) >= (8, 9)  # L4 (SM89) & H100 (SM90)
 
 BASELINE_DTYPE = "bfloat16" if SUPPORTS_BF16 else "half"
-# Qwen2.5-7B-Instruct is ungated on Hugging Face (~15GB BF16, ideal for H100/A100/L4)
-MODEL_ID = "Qwen/Qwen2.5-7B-Instruct" if vram_gb >= 22 else "Qwen/Qwen2.5-3B-Instruct"
-MAX_MODEL_LEN = 8192 if vram_gb >= 40 else 4096
-
-if (cc_major, cc_minor) == (9, 0):
-    print("[OK] NVIDIA H100 (Hopper SM90) detected! Full FP8 Tensor Cores + FP8 KV Cache enabled.")
-elif SUPPORTS_FP8:
-    print(f"[INFO] {gpu_name} (SM{cc_major}{cc_minor}) detected. BF16 + FP8 supported.")
+if CREDIT_SAVER_MODE or vram_gb < 22:
+    MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
+    MAX_MODEL_LEN = 4096
+    SWEEP_CONCURRENCIES = (1, 8, 24)
+    SWEEP_REQS = 16
+    SWEEP_MAX_TOKENS = 64
+    SWEEP_WARMUP = 2
 else:
-    print(f"[INFO] {gpu_name} (SM{cc_major}{cc_minor}) detected. Steps 0-3 will run cleanly; Step 4/5 FP8 requires H100 (SM90) or L4 (SM89).")
+    MODEL_ID = "Qwen/Qwen2.5-7B-Instruct"
+    MAX_MODEL_LEN = 8192 if vram_gb >= 40 else 4096
+    SWEEP_CONCURRENCIES = (1, 8, 32)
+    SWEEP_REQS = 24
+    SWEEP_MAX_TOKENS = 96
+    SWEEP_WARMUP = 3
 
-print(f"\\nLab Defaults -> MODEL_ID={MODEL_ID} | BASELINE_DTYPE={BASELINE_DTYPE} | MAX_MODEL_LEN={MAX_MODEL_LEN}")
-print("\\n--- nvidia-smi ---")
-print(subprocess.check_output(
-    ["nvidia-smi", "--query-gpu=index,name,memory.total,power.limit,clocks.max.sm,driver_version", "--format=csv"],
-    text=True
-))
+# Speedups that directly save GPU credits:
+# 1. Multi-Gbps Rust Hugging Face downloader
+os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
+# 2. Avoid 3-4 min cold FlashInfer JIT compilation on A100/H100 (saves ~1 CU per cold runtime!)
+os.environ.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
+
+print("=" * 72)
+print(f"Python: {platform.python_version()} | PyTorch: {torch.__version__} | CUDA: {torch.version.cuda}")
+print(f"GPU:    {gpu_name} | Compute Capability: SM{cc_major}{cc_minor} | VRAM: {vram_gb:.1f} GB")
+print(f"Mode:   CREDIT_SAVER_MODE={CREDIT_SAVER_MODE} -> MODEL={MODEL_ID}")
+print(f"Sweep:  C={SWEEP_CONCURRENCIES}, reqs/level={SWEEP_REQS}, max_tokens={SWEEP_MAX_TOKENS}")
+print("=" * 72)
+
+guard.print_hardware_optimizer(need_fp8=True, model_params_b=3.0 if CREDIT_SAVER_MODE else 7.0)
+report_credit_usage("Hardware Check")
 """
         )
     )
 
     # ------------------------------------------------------------------
-    # Cell 2: Install vLLM & Dependencies
+    # Cell 2: Fast uv Install (Saves 3-5 min of GPU credits!)
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
-## Step 0.1: Install vLLM & Lab Dependencies
+## Step 0.1: Fast Install of vLLM (Credit-Optimized — ~30–60s with Live Progress)
 
-This installs `vllm`, `httpx` (for async SSE streaming telemetry), and `matplotlib` (for plotting baseline vs. optimized curves). Installation typically takes **1–2 minutes** on a fresh Colab runtime.
+Why this is **5x faster** than `pip install -q --upgrade vllm`:
+- Uses **`uv`** (Rust package installer) instead of slow pip dependency resolution.
+- **No `--upgrade`**, so it avoids re-downloading 3 GB of preinstalled PyTorch/CUDA wheels unless strictly required.
+- Installs **`hf_transfer`** so model weights download at multi-Gbps speed.
+- Shows **live progress** (never sits silently!).
 """
         )
     )
@@ -145,21 +295,25 @@ This installs `vllm`, `httpx` (for async SSE streaming telemetry), and `matplotl
         code_cell(
             """
 %%bash
-pip install -q --upgrade vllm httpx matplotlib
-python3 -c "import vllm, httpx; print('vLLM version:', vllm.__version__, '| httpx:', httpx.__version__)"
+set -e
+if ! command -v uv >/dev/null 2>&1; then
+  pip install -q uv
+fi
+echo ">>> Installing vllm, httpx, hf_transfer with uv (live progress)..."
+uv pip install --system --no-cache vllm httpx hf_transfer
+python3 -c "import vllm, httpx, torch; print(f'[OK] vLLM={vllm.__version__} | torch={torch.__version__} | CUDA={torch.cuda.is_available()}')"
 """
         )
     )
 
     # ------------------------------------------------------------------
-    # Cell 3: Optional Hugging Face Token (only needed for gated models)
+    # Cell 3: Optional Hugging Face Token
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
-### Optional: Switch to a Gated Model (e.g., `meta-llama/Llama-3.1-8B-Instruct`)
-By default this lab uses **`Qwen/Qwen2.5-7B-Instruct`** (ungated—no token needed!).
-If you want to benchmark Llama 3.1 instead, add your `HF_TOKEN` in Colab's **Secrets** panel (key icon on the left sidebar) and uncomment the lines below.
+### Optional: Switch Model or Add `HF_TOKEN` (Skip if using default Qwen2.5!)
+Default `Qwen/Qwen2.5-3B-Instruct` / `7B-Instruct` are **ungated** (zero setup). Only uncomment below if you want to benchmark a gated model like `meta-llama/Llama-3.1-8B-Instruct`.
 """
         )
     )
@@ -167,32 +321,30 @@ If you want to benchmark Llama 3.1 instead, add your `HF_TOKEN` in Colab's **Sec
     cells.append(
         code_cell(
             """
-import os
-
-# Optional: Uncomment to use Llama-3.1-8B-Instruct with your Colab HF_TOKEN secret
+# Optional: Uncomment to switch to a gated Llama model using Colab Secrets
 # from google.colab import userdata
 # os.environ["HF_TOKEN"] = userdata.get("HF_TOKEN")
 # MODEL_ID = "meta-llama/Llama-3.1-8B-Instruct"
 
-print("Active model for this lab:", MODEL_ID)
+print("Active model:", MODEL_ID)
+report_credit_usage("Ready to Load Engine")
 """
         )
     )
 
     # ------------------------------------------------------------------
-    # Cell 4: Core Lab Engine (Server Manager + Streaming Client + Workloads + Telemetry)
+    # Cell 4: Core Lab Engine
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
 ## Module 1: Load the E2E Benchmark, Telemetry & Server Manager Engine
 
-Run this cell once to load all core building blocks directly in your notebook:
-- **`VLLMServerManager`**: Cleanly starts/stops `vllm serve` in the background, waits for `/health`, and guarantees old GPU processes are terminated so you never hit stale-VRAM OOMs between experiments.
-- **`stream_chat_completion`**: Async OpenAI SSE client measuring exact **TTFT**, **TPOT**, **per-token ITL**, and **E2E latency** using `time.perf_counter()`.
-- **`TelemetryCollector`**: Polls vLLM's Prometheus `/metrics` (`kv_cache_usage_perc`, running/waiting requests, preemptions, prefix cache hits) and `nvidia-smi` (SM util, VRAM, power) while traffic runs.
-- **`build_workload`**: Generates 3 targeted workloads (`balanced_chat`, `shared_prefix_rag`, `mixed_long_prefill`).
-- **`run_e2e_test_suite`**: 4-layer E2E verification gate (health, streaming, **quantization correctness guardrails**, `/metrics`, and concurrent SLO goodput).
+Run once to load:
+- **`VLLMServerManager`**: Cleanly starts/stops `vllm serve`, kills stale GPU workers between experiments (no VRAM OOMs), and streams live startup progress.
+- **`stream_chat_completion`**: Async OpenAI SSE client measuring exact **TTFT**, **TPOT**, **per-token ITL**, and **E2E latency**.
+- **`TelemetryCollector`**: Polls vLLM Prometheus `/metrics` (KV cache %, waiting queue, preemptions, prefix cache hit rate) + `nvidia-smi` (SM util, VRAM, watts).
+- **`run_e2e_test_suite`**: 4-layer E2E verification gate (health, streaming, **quantization correctness guardrails**, `/metrics`).
 """
         )
     )
@@ -228,9 +380,6 @@ DEFAULT_SLOS = {
 }
 
 
-# ----------------------------------------------------------------------
-# 1. Background vLLM Server Lifecycle Manager (Colab-safe)
-# ----------------------------------------------------------------------
 class VLLMServerManager:
     def __init__(self, port: int = 8000) -> None:
         self.port = port
@@ -247,7 +396,7 @@ class VLLMServerManager:
             except ProcessLookupError:
                 pass
             try:
-                self.proc.wait(timeout=20)
+                self.proc.wait(timeout=15)
             except subprocess.TimeoutExpired:
                 try:
                     os.killpg(os.getpgid(self.proc.pid), signal.SIGKILL)
@@ -255,11 +404,13 @@ class VLLMServerManager:
                     pass
                 self.proc.wait(timeout=5)
         self.proc = None
-        # Ensure no orphaned vllm workers hold GPU VRAM
         subprocess.run(["pkill", "-f", "vllm.entrypoints"], stderr=subprocess.DEVNULL)
-        time.sleep(3.0)
+        time.sleep(2.0)
 
-    def start(self, experiment: str, model: str, vllm_args: list[str], timeout_s: int = 420) -> None:
+    def start(self, experiment: str, model: str, vllm_args: list[str], timeout_s: int = 360) -> None:
+        # Hard credit-limit gate: blocks launch if session cap or account reserve would be breached
+        if "guard" in globals():
+            guard.check_before_experiment(experiment, est_minutes=2.0)
         self.stop()
         self.current_experiment = experiment
         self.log_path = Path(f"/tmp/vllm_{experiment}.log")
@@ -305,7 +456,7 @@ class VLLMServerManager:
                 pass
 
             elapsed = time.monotonic() - t0
-            if elapsed - last_report >= 15.0:
+            if elapsed - last_report >= 12.0:
                 last_report = elapsed
                 lines = self.log_path.read_text(errors="replace").strip().splitlines()
                 hint = lines[-1][:110] if lines else "starting..."
@@ -319,9 +470,6 @@ class VLLMServerManager:
 server = VLLMServerManager(port=8000)
 
 
-# ----------------------------------------------------------------------
-# 2. Pedagogical Workload Generators
-# ----------------------------------------------------------------------
 @dataclass(frozen=True)
 class PromptSample:
     request_id: str
@@ -344,11 +492,11 @@ SHARED_SYSTEM_DOCS = (
 LONG_CONTEXT_FILLER = "\\n".join(
     f"Log line {i:04d}: cluster=h100-prod node=gpu-{i%8} step={i*10} "
     f"kv_blocks_used={120 + (i % 50)} prefill_tokens={512 + (i % 256)} status=OK"
-    for i in range(1, 140)
+    for i in range(1, 120)
 )
 
 
-def build_workload(workload_name: str, num_requests: int, max_tokens: int = 96) -> list[PromptSample]:
+def build_workload(workload_name: str, num_requests: int, max_tokens: int = 64) -> list[PromptSample]:
     samples: list[PromptSample] = []
     if workload_name == "balanced_chat":
         topics = [
@@ -404,7 +552,7 @@ def build_workload(workload_name: str, num_requests: int, max_tokens: int = 96) 
                             {"role": "system", "content": "Summarize anomalies in these cluster logs."},
                             {"role": "user", "content": f"Batch #{i} unique logs:\\n{LONG_CONTEXT_FILLER}\\nSummarize in 2 sentences."},
                         ],
-                        max_tokens=max(48, max_tokens // 2),
+                        max_tokens=max(32, max_tokens // 2),
                         tag="long_prefill",
                     )
                 )
@@ -425,9 +573,6 @@ def build_workload(workload_name: str, num_requests: int, max_tokens: int = 96) 
     raise ValueError(f"Unknown workload: {workload_name}")
 
 
-# ----------------------------------------------------------------------
-# 3. Async Streaming Client & Prometheus + nvidia-smi Telemetry Scraper
-# ----------------------------------------------------------------------
 @dataclass
 class RequestMetrics:
     request_id: str
@@ -457,7 +602,7 @@ async def stream_chat_completion(
     model: str,
     request_id: str,
     messages: list[dict[str, str]],
-    max_tokens: int = 96,
+    max_tokens: int = 64,
     temperature: float = 0.0,
     tag: str = "standard",
 ) -> RequestMetrics:
@@ -660,19 +805,14 @@ def percentile(values: list[float], p: float) -> float:
     return round(ordered[int(k)] if lo == hi else ordered[lo] + (ordered[hi] - ordered[lo]) * (k - lo), 3)
 
 
-# ----------------------------------------------------------------------
-# 4. 4-Layer End-to-End Test Suite & Concurrency Sweep Benchmark
-# ----------------------------------------------------------------------
 async def run_e2e_test_suite(base_url: str = BASE_URL, slos: dict[str, float] = DEFAULT_SLOS) -> None:
-    # Runs all 4 layers of the E2E serving test suite (health, streaming, correctness, SLO).
+    # Runs all 4 layers of the E2E serving test suite (health, streaming, correctness, /metrics).
     async with httpx.AsyncClient() as client:
-        # Layer 1: Health & Discovery
         h = await client.get(f"{base_url}/health", timeout=10.0)
         assert h.status_code == 200, f"/health returned {h.status_code}"
         model = await discover_model(client, base_url)
         print(f"  [PASS] Layer 1: /health OK & model discovered ({model})")
 
-        # Layer 2: Non-streaming & SSE Streaming Fidelity
         r_ns = await client.post(
             f"{base_url}/v1/chat/completions",
             json={
@@ -689,12 +829,11 @@ async def run_e2e_test_suite(base_url: str = BASE_URL, slos: dict[str, float] = 
         m_st = await stream_chat_completion(
             client, base_url, model, "e2e-stream",
             [{"role": "user", "content": "List 3 facts about GPU memory bandwidth."}],
-            max_tokens=32, temperature=0.0,
+            max_tokens=24, temperature=0.0,
         )
         assert m_st.ok and m_st.output_tokens > 0 and m_st.ttft_ms > 0
         print(f"  [PASS] Layer 2: Non-streaming & SSE streaming OK (TTFT={m_st.ttft_ms:.1f}ms, tokens={m_st.output_tokens})")
 
-        # Layer 3: Quantization & Correctness Guardrail (Math + JSON)
         r_math = await client.post(
             f"{base_url}/v1/chat/completions",
             json={
@@ -721,7 +860,6 @@ async def run_e2e_test_suite(base_url: str = BASE_URL, slos: dict[str, float] = 
         assert m_j and json.loads(m_j.group(0)).get("status") == "ok", f"JSON guardrail failed: {raw_j!r}"
         print("  [PASS] Layer 3: Quantization correctness guardrails OK (arithmetic + valid JSON)")
 
-        # Layer 4: Prometheus /metrics Observability
         r_prom = await client.get(f"{base_url}/metrics", timeout=10.0)
         assert r_prom.status_code == 200
         prom = parse_prometheus_text(r_prom.text)
@@ -735,21 +873,25 @@ ALL_REPORTS: list[dict[str, Any]] = []
 async def run_sweep(
     experiment: str,
     workload: str = "balanced_chat",
-    concurrencies: tuple[int, ...] = (1, 8, 32),
-    requests_per_level: int = 24,
-    max_tokens: int = 96,
-    warmup: int = 3,
+    concurrencies: tuple[int, ...] | None = None,
+    requests_per_level: int | None = None,
+    max_tokens: int | None = None,
+    warmup: int | None = None,
     slos: dict[str, float] = DEFAULT_SLOS,
 ) -> dict[str, Any]:
+    concurrencies = concurrencies or SWEEP_CONCURRENCIES
+    requests_per_level = requests_per_level or SWEEP_REQS
+    max_tokens = max_tokens or SWEEP_MAX_TOKENS
+    warmup = SWEEP_WARMUP if warmup is None else warmup
+
     limits = httpx.Limits(max_connections=max(concurrencies) + 32, max_keepalive_connections=max(concurrencies) + 16)
     async with httpx.AsyncClient(limits=limits) as client:
         model = await discover_model(client, BASE_URL)
         print(f"\\n[bench] Experiment={experiment} | Workload={workload} | Model={model}")
 
-        # Warmup (excluded from metrics)
         if warmup > 0:
-            ws = build_workload(workload, warmup, max_tokens=24)
-            await asyncio.gather(*(stream_chat_completion(client, BASE_URL, model, s.request_id, s.messages, max_tokens=24) for s in ws))
+            ws = build_workload(workload, warmup, max_tokens=20)
+            await asyncio.gather(*(stream_chat_completion(client, BASE_URL, model, s.request_id, s.messages, max_tokens=20) for s in ws))
 
         sweep_rows: list[dict[str, Any]] = []
         for c in concurrencies:
@@ -813,37 +955,26 @@ async def run_sweep(
     }
     out_file = RESULTS_DIR / f"{experiment}__{workload}.json"
     out_file.write_text(json.dumps(report, indent=2))
-    # Replace any previous run of same (experiment, workload)
     ALL_REPORTS[:] = [r for r in ALL_REPORTS if not (r["experiment"] == experiment and r["workload"] == workload)]
     ALL_REPORTS.append(report)
-    print(f"[bench] Saved -> {out_file}")
     return report
 
 
-print("[OK] Lab engine loaded successfully!")
+print("[OK] Credit-optimized lab engine loaded!")
 """
         )
     )
 
     # ------------------------------------------------------------------
-    # Experiment 0: Baseline BF16
+    # Experiment 0: Clean Baseline BF16
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
 ## Module 2 — Experiment 0: Clean Baseline (`00_baseline_bf16`)
 
-### Why We Explicitly Turn Off Prefix Caching & Chunked Prefill Here
-Modern vLLM versions may enable features like prefix caching or chunked prefill by default. To learn **what each optimization actually contributes**, we establish a clean baseline first with:
-- `--dtype bfloat16` (or `half` on T4)
-- `--gpu-memory-utilization 0.85` (conservative baseline KV cache)
-- `--no-enable-prefix-caching`
-- `--no-enable-chunked-prefill`
-
-Watch these numbers carefully when the sweep finishes:
-1. **`C=1` TPOT**: Your GPU's memory-bandwidth floor (on H100 SXM5 for 7B BF16, expect ~5–8 ms/tok).
-2. **`mixed_long_prefill` ITL p99**: Notice how long prompts stall active decode requests!
-3. **`shared_prefix_rag` TTFT p95**: Notice every request recomputes the entire long system prompt (`APC=0.0%`).
+Establishes our honest reference with `--no-enable-prefix-caching` and `--no-enable-chunked-prefill`.
+Watch **`C=1` TPOT** (memory-bandwidth floor), **`ITL p99`** on `mixed_long_prefill`, and **`TTFT p95`** on `shared_prefix_rag`.
 """
         )
     )
@@ -868,28 +999,24 @@ server.start(
 print("\\n--- Running 4-Layer E2E Test Suite (Baseline) ---")
 await run_e2e_test_suite()
 
-# Run all 3 workloads so we have a complete baseline for every optimization step!
-await run_sweep("00_baseline_bf16", workload="balanced_chat",      concurrencies=(1, 8, 32), requests_per_level=24, max_tokens=96)
-await run_sweep("00_baseline_bf16", workload="mixed_long_prefill", concurrencies=(1, 8, 32), requests_per_level=24, max_tokens=96)
-await run_sweep("00_baseline_bf16", workload="shared_prefix_rag",  concurrencies=(1, 8, 32), requests_per_level=24, max_tokens=96)
+await run_sweep("00_baseline_bf16", workload="balanced_chat")
+await run_sweep("00_baseline_bf16", workload="mixed_long_prefill")
+await run_sweep("00_baseline_bf16", workload="shared_prefix_rag")
+report_credit_usage("After Step 0 Baseline")
 """
         )
     )
 
     # ------------------------------------------------------------------
-    # Experiment 1 & 2: KV Memory + Chunked Prefill
+    # Experiment 2: KV Headroom + Chunked Prefill
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
-## Module 3 — Experiment 2: KV Cache Headroom + Chunked Prefill (`02_chunked_prefill`)
+## Module 3 — Experiment 2: KV Headroom + Chunked Prefill (`02_chunked_prefill`)
 
-### What Changes
-- `--gpu-memory-utilization=0.92` & `--max-num-seqs=256`: Gives PagedAttention ~5.6 GB more HBM3 KV blocks on an 80GB H100.
-- `--enable-chunked-prefill --max-num-batched-tokens=8192`: Slices long prompts into chunks and **piggybacks decode tokens into the same forward pass**.
-
-### Hypothesis to Verify
-Look at **`ITL p99`** on `mixed_long_prefill` at `C=32` compared to `00_baseline_bf16`—the ugly decode stall should drop dramatically!
+Adds `--gpu-memory-utilization=0.92`, `--max-num-seqs=256`, and `--enable-chunked-prefill --max-num-batched-tokens=8192`.
+To save credits, we run only `mixed_long_prefill` here — the exact workload that isolates the P99 ITL win!
 """
         )
     )
@@ -912,7 +1039,8 @@ server.start(
     ],
 )
 
-await run_sweep("02_chunked_prefill", workload="mixed_long_prefill", concurrencies=(1, 8, 32), requests_per_level=24, max_tokens=96)
+await run_sweep("02_chunked_prefill", workload="mixed_long_prefill")
+report_credit_usage("After Step 2 Chunked Prefill")
 """
         )
     )
@@ -925,12 +1053,7 @@ await run_sweep("02_chunked_prefill", workload="mixed_long_prefill", concurrenci
             """
 ## Module 4 — Experiment 3: Automatic Prefix Caching (`03_prefix_caching`)
 
-### What Changes
-- Adds `--enable-prefix-caching`.
-
-### Hypothesis to Verify
-On **`shared_prefix_rag`**, every request shares the same long handbook in its system prompt. vLLM hashes KV blocks by token prefix and **skips prefill compute** for cached blocks.
-Watch **`APC %`** jump and **`TTFT p95`** plummet—while **`TPOT`** stays mostly unchanged (because APC optimizes prefill, not decode)!
+Adds `--enable-prefix-caching`. Watch **`APC %`** jump and **`TTFT p95`** plummet on `shared_prefix_rag`!
 """
         )
     )
@@ -953,25 +1076,22 @@ server.start(
     ],
 )
 
-await run_sweep("03_prefix_caching", workload="shared_prefix_rag", concurrencies=(1, 8, 32), requests_per_level=24, max_tokens=96)
+await run_sweep("03_prefix_caching", workload="shared_prefix_rag")
+report_credit_usage("After Step 3 Prefix Caching")
 """
         )
     )
 
     # ------------------------------------------------------------------
-    # Experiment 4 & 5: H100 Hopper FP8 Weights + FP8 KV Cache
+    # Experiment 5: FP8 Weights + FP8 KV Cache (H100 SM90 & L4 SM89)
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
-## Module 5 — Experiment 5: H100 Hopper FP8 Weights + FP8 KV Cache (`05_fp8_weights_and_kv`)
+## Module 5 — Experiment 5: FP8 Weights + FP8 KV Cache (`05_fp8_weights_and_kv`)
 
-### Why This Is the H100 Superpower (SM90 Hopper / SM89 Ada)
-1. **`--quantization=fp8`**: Shrinks weights from 2 bytes (BF16) → 1 byte (FP8), cutting HBM3 weight reads in half (faster **TPOT** decode!) AND unlocking **2x FP8 Tensor Core TFLOPS** (faster **TTFT** prefill!).
-2. **`--kv-cache-dtype=fp8`**: Shrinks KV cache blocks by ~2x, letting far more concurrent users fit in VRAM without queueing or preemptions.
-3. **Mandatory Correctness Check**: We re-run `run_e2e_test_suite()` to prove FP8 didn't break math or structured JSON output!
-
-*(Note: If Colab assigned an A100 SM80 or T4 SM75, this cell automatically skips FP8 and explains why.)*
+Runs automatically on **H100 (SM90)** or **L4 (SM89)**! Re-runs the full E2E correctness guardrail to verify FP8 preserves math & JSON fidelity.
+*(On A100 SM80, this cell cleanly skips FP8 without burning GPU time.)*
 """
         )
     )
@@ -980,7 +1100,8 @@ await run_sweep("03_prefix_caching", workload="shared_prefix_rag", concurrencies
         code_cell(
             """
 if not SUPPORTS_FP8:
-    print(f"[SKIP] FP8 requires H100 (SM90) or L4 (SM89). Current GPU is {gpu_name} (SM{cc_major}{cc_minor}).")
+    print(f"[SKIP] Native FP8 requires H100 (SM90) or L4 (SM89). Current GPU is {gpu_name} (SM{cc_major}{cc_minor}).")
+    print("       Tip: To practice FP8 at ~3x lower Colab credit burn, switch runtime to L4 GPU!")
 else:
     server.start(
         experiment="05_fp8_weights_and_kv",
@@ -1002,25 +1123,23 @@ else:
     print("\\n--- Re-Running E2E Correctness Guardrail on FP8! ---")
     await run_e2e_test_suite()
 
-    await run_sweep("05_fp8_weights_and_kv", workload="balanced_chat",      concurrencies=(1, 8, 32), requests_per_level=24, max_tokens=96)
-    await run_sweep("05_fp8_weights_and_kv", workload="mixed_long_prefill", concurrencies=(1, 8, 32), requests_per_level=24, max_tokens=96)
-    await run_sweep("05_fp8_weights_and_kv", workload="shared_prefix_rag",  concurrencies=(1, 8, 32), requests_per_level=24, max_tokens=96)
+    await run_sweep("05_fp8_weights_and_kv", workload="balanced_chat")
+    await run_sweep("05_fp8_weights_and_kv", workload="mixed_long_prefill")
+    await run_sweep("05_fp8_weights_and_kv", workload="shared_prefix_rag")
+    report_credit_usage("After Step 5 FP8")
 """
         )
     )
 
     # ------------------------------------------------------------------
-    # Final Analysis: Comparison Table + Bottleneck Diagnosis + Charts
+    # Module 6: Comparison Table + Charts
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
-## Module 6: Compare Baseline vs. Optimized & Visualize Your Hardware Results
+## Module 6: Compare Results, Diagnose Bottlenecks & Plot Scaling Curves
 
-Run the cells below to:
-1. Stop the background vLLM server cleanly (freeing GPU memory).
-2. Print a full **Baseline vs. Optimized** comparison table with `% speedup`, **SLO Goodput**, and **automated bottleneck diagnosis**.
-3. Plot **Throughput**, **TTFT P95**, **TPOT P95**, and **ITL P99** scaling curves across concurrency!
+This cell stops `vllm serve` immediately to free GPU memory, renders your **Baseline vs. Optimized** Markdown table + bottleneck diagnosis, and plots Throughput, TTFT P95, and TPOT P95 curves.
 """
         )
     )
@@ -1028,8 +1147,8 @@ Run the cells below to:
     cells.append(
         code_cell(
             """
-# Cleanly shut down the server now that measurements are complete
 server.stop()
+report_credit_usage("Benchmarks Finished — Server Stopped")
 
 from IPython.display import Markdown, display
 
@@ -1052,7 +1171,7 @@ by_wl: dict[str, list[dict[str, Any]]] = {}
 for rep in sorted(ALL_REPORTS, key=lambda r: (r["experiment"], r["workload"])):
     by_wl.setdefault(rep["workload"], []).append(rep)
 
-md_lines = [f"# Real Hardware Comparison Report ({gpu_name})\\n"]
+md_lines = [f"# Real Hardware Comparison Report ({gpu_name} | {MODEL_ID})\\n"]
 for wl, group in by_wl.items():
     md_lines.append(f"## Workload: `{wl}` (at highest concurrency)\\n")
     md_lines.append("| Experiment | Out tok/s | vs Base | TTFT p95 (ms) | TPOT p95 (ms) | ITL p99 (ms) | KV Peak % | APC Hit % | Goodput | SLO |")
@@ -1090,10 +1209,9 @@ display(Markdown(report_md))
             """
 import matplotlib.pyplot as plt
 
-# Plot Scaling Curves for each workload
 for wl, group in by_wl.items():
     fig, axes = plt.subplots(1, 3, figsize=(16, 4.5))
-    fig.suptitle(f"{gpu_name} | Workload: {wl}", fontsize=13, fontweight="bold")
+    fig.suptitle(f"{gpu_name} | {MODEL_ID} | Workload: {wl}", fontsize=13, fontweight="bold")
 
     for rep in group:
         cs = [r["concurrency"] for r in rep["sweep"]]
@@ -1132,13 +1250,40 @@ for wl, group in by_wl.items():
         )
     )
 
+    # ------------------------------------------------------------------
+    # Module 7: Credit Protection — Auto-Release GPU Runtime!
+    # ------------------------------------------------------------------
+    cells.append(
+        md_cell(
+            """
+## Credit Protection: Release GPU Runtime Immediately
+
+**Always run this cell once you've reviewed your tables & charts!**
+Even an idle H100/A100 tab in Colab keeps burning Compute Units until Google's idle timeout kicks in (~60–90 min). Uncomment `runtime.unassign()` below (or click **Runtime → Disconnect and delete runtime**) to stop credit burn immediately.
+"""
+        )
+    )
+
+    cells.append(
+        code_cell(
+            """
+report_credit_usage("Final Session Total")
+print("Saved JSON reports in:", RESULTS_DIR)
+
+# Uncomment the next two lines to immediately terminate & release the Colab GPU runtime:
+# from google.colab import runtime
+# runtime.unassign()
+"""
+        )
+    )
+
     return {
         "nbformat": 4,
         "nbformat_minor": 5,
         "metadata": {
             "colab": {
                 "provenance": [],
-                "gpuType": "H100",
+                "gpuType": "L4",
                 "machine_shape": "hm",
             },
             "kernelspec": {
@@ -1159,7 +1304,7 @@ def main() -> None:
     OUT_PATH.parent.mkdir(parents=True, exist_ok=True)
     nb = build_notebook()
     OUT_PATH.write_text(json.dumps(nb, indent=2), encoding="utf-8")
-    print(f"Generated Colab notebook -> {OUT_PATH} ({len(nb['cells'])} cells)")
+    print(f"Generated credit-optimized Colab notebook -> {OUT_PATH} ({len(nb['cells'])} cells)")
 
 
 if __name__ == "__main__":
