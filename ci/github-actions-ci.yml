@@ -1,0 +1,42 @@
+name: CI — Unit Tests & Notebook Validation
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  validate:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Python 3.11
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install package and test dependencies
+        run: pip install -e ".[dev]"
+
+      - name: Run unit tests (Prometheus parser, CreditGuard, workloads, economics)
+        run: pytest -v tests/test_unit_core.py
+
+      - name: Validate Colab notebook syntax and schema
+        run: |
+          python3 - <<'PY'
+          import ast, json
+          from pathlib import Path
+          nb = json.loads(Path("notebooks/H100_vLLM_Optimization_Lab.ipynb").read_text(encoding="utf-8"))
+          assert nb["nbformat"] == 4
+          for i, c in enumerate([x for x in nb["cells"] if x["cell_type"] == "code"], 1):
+              src = "".join(c["source"])
+              if not src.lstrip().startswith("%%bash"):
+                  compile(src, f"<cell-{i}>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+          print(f"Verified {len(nb['cells'])} notebook cells cleanly.")
+          PY
+
+      - name: Validate experiment YAML schema
+        run: python3 scripts/launch_vllm.py --experiment 00_baseline_bf16 --dry-run

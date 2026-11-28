@@ -1,86 +1,122 @@
-# H100 + vLLM End-to-End Baseline & Optimization Lab
+# vLLM GPU Inference Optimization & Benchmarking Suite (H100 / A100 / L4)
 
-A complete, runnable **end-to-end test harness, benchmark suite, and learning lesson** for serving LLMs on NVIDIA H100 GPUs with vLLM.
+[![CI](https://github.com/chaudharyshivangini/h100-vllm-optimization-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/chaudharyshivangini/h100-vllm-optimization-lab/actions/workflows/ci.yml)
+[![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
+[![Serving Engine: vLLM](https://img.shields.io/badge/serving-vLLM-orange.svg)](https://docs.vllm.ai/)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-Start by reading **[LESSON.md](LESSON.md)** for the full step-by-step curriculum.
+A **production-grade end-to-end LLM serving benchmark, roofline profiler, and controlled optimization harness** built for **vLLM** on NVIDIA Hopper (`H100`), Ampere (`A100`), and Ada (`L4`) GPUs.
 
-## Project Layout
+Designed around **first-principles GPU systems engineering** (roofline MBU/MFU analysis, PagedAttention KV-cache capacity modeling, SLO goodput & `$/1M token` unit economics, and 4-layer quantization correctness gates) — not ad-hoc flag tuning.
+
+---
+
+## Headline Verified Hardware Results
+
+> Full reproducible logs, hardware fingerprints, and systems post-mortems live in **[benchmarks/README.md](benchmarks/README.md)**.
+
+### Run 001 — Baseline BF16 on `NVIDIA A100-SXM4-80GB` (`Qwen/Qwen2.5-7B-Instruct`, vLLM `0.34.0`)
+
+| Concurrency | Output Throughput | Batch Scaling | TTFT p95 | TPOT p95 | ITL p99 | KV Cache Peak | Est. Cost / 1M Goodput\* | E2E SLO Gate |
+| :---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `C = 1` | 96.9 tok/s | 1.0× | 24.7 ms | **10.2 ms** *(73.2% MBU)* | 42.7 ms | 0.0% | \$6.31 | **PASS (4/4)** |
+| `C = 8` | 721.4 tok/s | **7.4×** | 73.1 ms | **10.6 ms** | 44.5 ms | 0.1% | \$0.85 | **PASS (4/4)** |
+| `C = 32` | **2,458.4 tok/s** | **25.4×** | 175.6 ms | **11.4 ms** *(12.0% MFU)* | **47.4 ms** | 0.4% | **\$0.25** | **PASS (4/4)** |
+
+_\*Reference A100 cloud pricing (\$2.20/hr). SLOs: `TTFT p95 <= 500 ms`, `TPOT p95 <= 35 ms`, `0` errors, `0` KV preemptions._
+
+**Key Production Systems Findings (Run 001):**
+- **Roofline Validation:** `C = 1` TPOT of `10.2 ms` measured `1.49 TB/s` effective HBM bandwidth (**73.2% MBU** of A100's 2.04 TB/s peak). Scaling to `C = 32` delivered **25.4× throughput** and **25.4× lower cost per 1M goodput tokens** (`$6.31 → $0.25`) while adding only `+1.2 ms` to TPOT — proving $C = 32 \ll B^* = 153$ remains memory-bandwidth-bound (`12.0% MFU`).
+- **Cold-Start JIT Remediation:** Diagnosed a `262.6s` cold boot caused by first-run `flashinfer.jit` compilation; switching to `VLLM_ATTENTION_BACKEND=FLASH_ATTN` + `uv` + `hf_transfer` reduced startup overhead by **>4×**.
+- **Tail-Latency Attribution:** Isolated a `4.2×` decode stutter (`ITL p99 = 47.4 ms` vs `TPOT p95 = 11.4 ms`) caused by unchunked prefills stalling active decode batches — directly targeted by Experiment `02_chunked_prefill`.
+
+---
+
+## System Architecture
+
+```mermaid
+flowchart LR
+    W["Workload Generators\n(balanced_chat · shared_prefix_rag · mixed_long_prefill)"] --> C["Async OpenAI SSE Client\n(Exact TTFT · TPOT · per-token ITL)"]
+    C --> V["vLLM Serving Engine\n(BF16 · Chunked Prefill · APC · FP8)"]
+    V --> P["Async Telemetry Scraper\n(Prometheus /metrics + nvidia-smi)"]
+    V --> Q["4-Layer E2E Quality Gate\n(Health · SSE · Math/JSON · Preemptions=0)"]
+    C --> R["Roofline & Economics Analyzer\n(MBU/MFU · SLO Goodput · $/1M Tok)"]
+    P --> R
+    Q --> R
+    G["CreditGuard Budget & Auto-Disconnect\n(GPU SKU Optimizer · Hard CU Stop)"] -.-> V
+```
+
+---
+
+## Engineering Highlights
+
+- **4-Layer Production E2E Gate ([tests/test_e2e_vllm.py](tests/test_e2e_vllm.py)):** Validates `/health`, `/v1/models`, SSE streaming fidelity, **deterministic greedy quantization guardrails** (arithmetic + strict JSON to catch FP8 NaNs/regressions), Prometheus `/metrics` gauges, and concurrent SLO goodput with `preemptions == 0`.
+- **Non-Blocking Telemetry Architecture ([src/vllm_lab/metrics_scraper.py](src/vllm_lab/metrics_scraper.py)):** Synchronously snapshots baseline Prometheus counters before load dispatch and offloads blocking `nvidia-smi` subprocess polling via `asyncio.to_thread` so client latency timers remain jitter-free.
+- **Controlled Single-Variable Optimization Ladder ([configs/experiments.yaml](configs/experiments.yaml)):**
+  - `00_baseline_bf16` → Clean BF16 reference (`--no-enable-prefix-caching --no-enable-chunked-prefill`)
+  - `01_kv_memory_tuned` → PagedAttention KV headroom (`--gpu-memory-utilization=0.92 --max-num-seqs=256`)
+  - `02_chunked_prefill` → Eliminates prefill-induced P99 ITL stalls (`--enable-chunked-prefill`)
+  - `03_prefix_caching` → Automatic Prefix Caching (`--enable-prefix-caching`) for RAG/shared system prompts
+  - `04_fp8_hopper` → Native FP8 weights & GEMM (`--quantization=fp8`) on SM89/SM90
+  - `05_fp8_weights_and_kv` → FP8 weights + `--kv-cache-dtype=fp8` (~2× KV capacity)
+  - `06_70b_tp2_fp8_reference` → Multi-H100 NVLink Tensor Parallelism (`TP=2`) reference
+- **Unit Economics & Cost Guardrails ([src/vllm_lab/credit_guard.py](src/vllm_lab/credit_guard.py), [src/vllm_lab/compare.py](src/vllm_lab/compare.py)):** Computes `$/1M Goodput Tokens` and `CU/1M Goodput Tokens`, enforces hard GPU credit caps before experiment launches, recommends the lowest-cost GPU SKU (`L4` vs `A100` vs `H100`), and auto-archives results to Drive before calling `runtime.unassign()`.
+- **Graduate Systems Curriculum:** Full roofline derivations, critical batch size $B^*$, GQA KV-cache byte math, CMU profiling attribution table, and Stanford 100-point grading rubric in **[LESSON.md](LESSON.md)** and **[UNIVERSITY_LAB_GUIDE.md](UNIVERSITY_LAB_GUIDE.md)**.
+
+---
+
+## Repository Structure
 
 ```text
 h100-vllm-optimization-lab/
-├── LESSON.md                     # Structured learning lesson (Modules 0–6)
+├── README.md                          # Executive summary, verified results & architecture
+├── LESSON.md                          # End-to-end H100 + vLLM optimization curriculum
+├── UNIVERSITY_LAB_GUIDE.md            # MIT 6.5940 · CMU 10-714 · Stanford CS336 rigor guide
+├── benchmarks/
+│   ├── README.md                      # Chronological hardware benchmark ledger
+│   └── runs/                          # Detailed per-run reports, fingerprints & post-mortems
 ├── configs/
-│   └── experiments.yaml          # Baseline + 5 progressive optimization profiles
+│   └── experiments.yaml               # Declarative single-variable ablation matrix + SLOs
+├── notebooks/
+│   └── H100_vLLM_Optimization_Lab.ipynb  # Self-contained Colab notebook (Drive save + auto-disconnect)
 ├── scripts/
-│   ├── check_h100_env.sh         # Pre-flight H100 GPU/CUDA/vLLM hardware fingerprint
-│   ├── launch_vllm.py            # Launches vLLM for any experiment profile & explains every flag
-│   └── run_local_demo.sh         # Runs a complete baseline vs optimized lab locally (no GPU required)
+│   ├── check_h100_env.sh              # GPU / SM90 / NVLink / CUDA / vLLM hardware fingerprint
+│   ├── launch_vllm.py                 # Pedagogical vLLM launcher with flag breakdown
+│   ├── build_colab_notebook.py        # Reproducible notebook generator
+│   └── run_local_demo.sh              # Zero-GPU local E2E demo via H100 physics simulator
 ├── src/vllm_lab/
-│   ├── client.py                 # Async OpenAI streaming client (exact TTFT, TPOT/ITL, E2E latency)
-│   ├── workloads.py              # 3 workloads: balanced_chat, shared_prefix_rag, mixed_long_prefill
-│   ├── metrics_scraper.py        # Scrapes vLLM Prometheus /metrics + nvidia-smi during load
-│   ├── runner.py                 # E2E benchmark orchestrator (warmup -> sweep -> SLO goodput -> JSON)
-│   ├── compare.py                # Compares baseline vs optimized JSON results + bottleneck diagnosis
-│   └── mock_vllm_server.py       # H100 physics simulator for practicing locally without a GPU
-└── tests/
-    └── test_e2e_vllm.py          # Pytest E2E suite (health, streaming, determinism, SLOs, telemetry)
+│   ├── client.py                      # Async SSE streaming client (TTFT, TPOT, ITL, E2E)
+│   ├── workloads.py                   # balanced_chat, shared_prefix_rag, mixed_long_prefill
+│   ├── metrics_scraper.py             # Non-blocking Prometheus /metrics + nvidia-smi collector
+│   ├── runner.py                      # Concurrency sweep orchestrator + SLO goodput gate
+│   ├── compare.py                     # Baseline-vs-optimized table + $/1M goodput + diagnosis
+│   ├── credit_guard.py                # Colab GPU credit limit detector & SKU cost optimizer
+│   └── mock_vllm_server.py            # Local H100 physics simulator for CI & Mac testing
+├── tests/
+│   ├── test_e2e_vllm.py               # 4-layer live vLLM E2E test suite
+│   └── test_unit_core.py              # Fast GPU-free unit test suite (GitHub Actions CI)
+└── .github/workflows/ci.yml           # Automated CI: unit tests + notebook & YAML validation
 ```
 
-## Quickstart 0: Run on Real GPU Hardware in Google Colab (Recommended!)
+---
 
-A **fully self-contained Google Colab notebook** is ready at **[notebooks/H100_vLLM_Optimization_Lab.ipynb](notebooks/H100_vLLM_Optimization_Lab.ipynb)**:
+## Quickstart
 
-1. Open [Google Colab](https://colab.research.google.com/) → **File → Upload notebook** → select `notebooks/H100_vLLM_Optimization_Lab.ipynb`.
-2. Click **Runtime → Change runtime type → Hardware accelerator → H100 GPU** *(automatically adapts if you select A100 or L4)*.
-3. Run cells top-to-bottom:
-   - Fingerprints your GPU (SM90 Hopper check, VRAM, CUDA, `nvidia-smi`)
-   - Installs `vllm` and launches `vllm serve` in the background with clean GPU memory cleanup between runs
-   - Executes the 4-layer E2E test suite (including **FP8 quantization correctness guardrails**)
-   - Benchmarks `00_baseline_bf16` → `02_chunked_prefill` → `03_prefix_caching` → `05_fp8_weights_and_kv`
-   - Renders the comparison table, bottleneck diagnosis, and Matplotlib scaling charts!
-
-## Quickstart 1: Practice Locally Right Now (macOS / No GPU)
-
-Run the end-to-end demo script (uses `mock_vllm_server.py` simulating H100 prefill/decode physics):
-
+### 1. Run Locally Without a GPU (Unit Tests + Full Simulated E2E Lab)
 ```bash
-bash scripts/run_local_demo.sh
+pip install -e ".[dev]"
+pytest -v tests/test_unit_core.py       # Fast unit tests (same as CI)
+bash scripts/run_local_demo.sh          # Full baseline-vs-FP8 E2E demo on local simulator
 ```
 
-## Quickstart 2: Run on an NVIDIA H100 Node
+### 2. Run on Real GPU Hardware (Google Colab — L4 / A100 / H100)
+Upload **[notebooks/H100_vLLM_Optimization_Lab.ipynb](notebooks/H100_vLLM_Optimization_Lab.ipynb)** to Google Colab, select an **L4** (lowest credit cost with full FP8), **A100**, or **H100** runtime, and click **Runtime → Run all**. Results and PNG charts auto-archive to Google Drive before `CreditGuard` releases the GPU runtime.
 
-1. **Install dependencies on your H100 machine**:
-   ```bash
-   pip install -r requirements.txt
-   # Install vLLM if not already present (CUDA 12.x):
-   # pip install vllm
-   ```
-
-2. **Fingerprint your H100 hardware**:
-   ```bash
-   bash scripts/check_h100_env.sh
-   ```
-
-3. **Terminal 1 — Launch the Baseline vLLM Server**:
-   ```bash
-   python3 scripts/launch_vllm.py --experiment 00_baseline_bf16
-   ```
-
-4. **Terminal 2 — Run the E2E Functional & SLO Test Suite**:
-   ```bash
-   PYTHONPATH=src pytest -v tests/test_e2e_vllm.py
-   ```
-
-5. **Terminal 2 — Run the Concurrency Sweep Benchmark**:
-   ```bash
-   PYTHONPATH=src python3 -m vllm_lab.runner \
-     --experiment 00_baseline_bf16 \
-     --workload balanced_chat \
-     --concurrencies 1,8,32,64
-   ```
-
-6. **Step Up the Optimization Ladder & Compare**:
-   Repeat steps 3–5 for `01_kv_memory_tuned`, `02_chunked_prefill`, `03_prefix_caching`, `04_fp8_hopper`, and `05_fp8_weights_and_kv`, then compare everything against your baseline:
-   ```bash
-   PYTHONPATH=src python3 -m vllm_lab.compare results/*.json
-   ```
+### 3. Run on a Dedicated H100 / A100 Server
+```bash
+bash scripts/check_h100_env.sh
+python3 scripts/launch_vllm.py --experiment 00_baseline_bf16
+pytest -v tests/test_e2e_vllm.py
+python3 -m vllm_lab.runner --experiment 00_baseline_bf16 --workload balanced_chat --concurrencies 1,8,32,64
+python3 -m vllm_lab.compare results/*.json --gpu-usd-per-hr 3.50 --out results/comparison.md
+```
