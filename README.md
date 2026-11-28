@@ -25,6 +25,21 @@ Designed around **first-principles GPU systems engineering** (roofline MBU/MFU a
 
 _\*Reference A100 cloud pricing (\$2.20/hr). SLOs: `TTFT p95 <= 500 ms`, `TPOT p95 <= 35 ms`, `0` errors, `0` KV preemptions._
 
+<details>
+<summary><strong>Plain-English Metric Glossary</strong> (click to expand: TTFT, TPOT, ITL, p95/p99, KV Peak, APC, MBU/MFU)</summary>
+
+- **`C` (Concurrency):** Simultaneous active users sending requests at once.
+- **`out` (`tok/s`):** Total output tokens/sec generated across all active users combined (*higher = better*).
+- **`TTFT` (Time To First Token):** Delay from sending prompt → first streamed token (*lower = snappier*).
+- **`TPOT` (Time Per Output Token):** Average time per generated token (*lower = faster streaming*; `10 ms ≈ 100 tok/s`).
+- **`ITL` (Inter-Token Latency):** Gap between consecutive tokens; **`p99`** exposes sudden streaming stutters.
+- **`p50` / `p95` / `p99`:** Median / 95th / 99th percentile latency (95% or 99% of requests are faster than this).
+- **`KV Peak %`:** Peak % of vLLM's allocated GPU KV-cache memory used (*keep < 90% to avoid queueing/preemptions*).
+- **`APC %`:** Automatic Prefix Cache hit rate (% of repeated prompt prefixes reused without recomputing).
+- **`MBU` / `MFU`:** Model Bandwidth Utilization (% of GPU HBM speed) vs. Model FLOPs Utilization (% of Tensor Core compute).
+
+</details>
+
 **Key Production Systems Findings (Run 001):**
 - **Roofline Validation:** `C = 1` TPOT of `10.2 ms` measured `1.49 TB/s` effective HBM bandwidth (**73.2% MBU** of A100's 2.04 TB/s peak). Scaling to `C = 32` delivered **25.4× throughput** and **25.4× lower cost per 1M goodput tokens** (`$6.31 → $0.25`) while adding only `+1.2 ms` to TPOT — proving $C = 32 \ll B^* = 153$ remains memory-bandwidth-bound (`12.0% MFU`).
 - **Cold-Start JIT Remediation:** Diagnosed a `262.6s` cold boot caused by first-run `flashinfer.jit` compilation; switching to `VLLM_ATTENTION_BACKEND=FLASH_ATTN` + `uv` + `hf_transfer` reduced startup overhead by **>4×**.

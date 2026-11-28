@@ -65,6 +65,25 @@ This notebook runs a **real vLLM serving engine** on GPU hardware and walks you 
 | **H100 (80GB)** | `SM90` (Hopper) | **Yes! (2x TFLOPS)** | High (~15–20+ CU/hr) | Final full-scale benchmark run once you've practiced on L4/A100 |
 
 > **Credit-Saving Tip:** Keep `CREDIT_SAVER_MODE = True` below for your first full walkthrough (~4–6 minutes total runtime, **~0.5–1.5 compute units**). Always run the **final disconnect cell** at the bottom when done so Colab stops billing immediately!
+
+---
+
+### Quick Plain-English Decoder: How to Read Every Output Line
+You'll see lines like this after every benchmark sweep:
+`C= 1 | out= 96.9 tok/s | TTFT p95= 24.7ms | TPOT p95= 10.2ms | ITL p99= 42.7ms | KV peak= 0.0% | APC= 0.0% | SLO=PASS`
+
+| Metric | Stands For | Plain-English Meaning | Want It... |
+| --- | --- | --- | --- |
+| **`C=1` / `C=32`** | **Concurrency** | How many users are sending requests to the GPU **at the exact same time**. | Swept low → high |
+| **`out = 96.9 tok/s`** | **Output Throughput** | Total words/pieces (**tokens per second**) generated across *all* active users combined. | **Higher** |
+| **`TTFT p95 = 24.7ms`** | **Time To First Token** | How long a user waits after hitting Enter before the **very first word appears** (measures prompt reading + queue wait). | **Lower** |
+| **`TPOT p95 = 10.2ms`** | **Time Per Output Token** | Average time between each generated word (`10 ms/tok ≈ 100 words/sec` — way faster than humans read!). | **Lower** |
+| **`ITL p99 = 42.7ms`** | **Inter-Token Latency** | Worst-case **pause/stutter** between two consecutive words during streaming (spikes happen when a long prompt freezes other users). | **Lower** |
+| **`p50` / `p95` / `p99`** | **Percentiles** | `p50` = typical user (median); `p95` = 95% of requests were faster than this; `p99` = worst 1% tail experience. | **Lower** |
+| **`KV peak = 0.0%`** | **KV Cache Peak Usage** | Peak % of GPU memory holding active conversation memory (**Key-Value cache**). Hits `95%+` → requests start waiting or getting evicted. | **< 90%** |
+| **`APC = 0.0%`** | **Automatic Prefix Cache** | % of repeated prompt chunks reused from GPU memory instead of recomputed (`0%` when off; `~80–100%` on repeated RAG/system prompts!). | **Higher** |
+| **`SLO = PASS`** | **Service Level Objective** | Did this run stay fast enough for users (`TTFT p95 <= 500ms`, `TPOT p95 <= 35ms`, zero errors, zero evictions)? | **PASS** |
+| **`MBU` / `MFU`** | **Model Bandwidth / FLOPs Util** | % of your GPU's max memory speed (`MBU`) vs. max math speed (`MFU`) actually used. High MBU + low MFU = memory-bandwidth-bound! | Diagnostic |
 """
         )
     )

@@ -8,6 +8,7 @@ By the end of this lesson, you will not just copy-paste vLLM flags—you will un
 
 ## Table of Contents
 
+0. [Quick Plain-English Acronym Decoder (Read First!)](#quick-plain-english-acronym-decoder-read-first)
 1. [Module 0: Hardware & LLM Serving Mental Model (H100 Edition)](#module-0-hardware--llm-serving-mental-model-h100-edition)
 2. [Module 1: The Metrics That Actually Matter](#module-1-the-metrics-that-actually-matter)
 3. [Module 2: Step 1 — Establishing a Clean, Trustworthy Baseline](#module-2-step-1--establishing-a-clean-trustworthy-baseline)
@@ -15,6 +16,27 @@ By the end of this lesson, you will not just copy-paste vLLM flags—you will un
 5. [Module 4: The Optimization Ladder (One Knob at a Time)](#module-4-the-optimization-ladder-one-knob-at-a-time)
 6. [Module 5: Diagnosing Bottlenecks from Telemetry](#module-5-diagnosing-bottlenecks-from-telemetry)
 7. [Module 6: Hands-On Lab Exercises](#module-6-hands-on-lab-exercises)
+
+---
+
+## Quick Plain-English Acronym Decoder (Read First!)
+
+When you run a benchmark, you'll see a summary line like:
+`C= 1 | out= 96.9 tok/s | TTFT p95= 24.7ms | TPOT p95= 10.2ms | ITL p99= 42.7ms | KV peak= 0.0% | APC= 0.0% | SLO=PASS`
+
+Here is what every single piece means in plain English:
+
+- **`C=1` (Concurrency):** Number of users talking to the model **at the same time** (`C=32` = 32 simultaneous requests).
+- **`out = 96.9 tok/s` (Output Throughput):** Total tokens (roughly ~¾ of a word each) generated per second across **all** active users combined. **Higher = cheaper serving.**
+- **`TTFT p95 = 24.7 ms` (Time To First Token):** Wait time from sending a prompt until the **first word starts streaming**. Driven by prompt reading ("prefill") + queue wait. **Lower = snappier feel.**
+- **`TPOT p95 = 10.2 ms` (Time Per Output Token):** Average time to generate each subsequent token (`10 ms/tok` = ~100 tokens/sec per user). **Lower = faster typing speed.**
+- **`ITL p99 = 42.7 ms` (Inter-Token Latency):** Gap between two consecutive tokens. Watching **p99** catches sudden "freezes/stutters" when another user's long prompt interrupts streaming.
+- **`p50` / `p95` / `p99` (Percentiles):** `p50` = median (typical request); `p95` = 95% of requests were faster than this; `p99` = worst 1% tail. Always judge production systems by `p95`/`p99`, not averages!
+- **`KV peak = 0.0%` (KV Cache Peak Usage):** Peak % of allocated GPU memory holding active prompt/conversation state (Key-Value cache). If this hits `95%+`, new users queue up or get evicted ("preempted").
+- **`APC = 0.0%` (Automatic Prefix Cache Hit Rate):** % of shared prompt prefixes (like a long system prompt or RAG doc) reused from GPU memory without recomputing.
+- **`SLO = PASS` (Service Level Objective):** Pass/fail check confirming the server met your user latency goals (`TTFT p95 <= 500ms`, `TPOT p95 <= 35ms`, 0 errors, 0 evictions).
+- **`Goodput`:** % of requests that finished **with zero errors AND within your latency SLOs** (speed doesn't count if users timed out or saw freezes!).
+- **`MBU` / `MFU`:** **Model Bandwidth Utilization** (% of GPU memory speed used) vs. **Model FLOPs Utilization** (% of GPU compute math used).
 
 ---
 
