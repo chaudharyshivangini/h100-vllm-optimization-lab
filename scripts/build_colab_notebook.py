@@ -261,7 +261,7 @@ SUPPORTS_FP8 = (cc_major, cc_minor) >= (8, 9)  # L4 (SM89) & H100 (SM90)
 BASELINE_DTYPE = "bfloat16" if SUPPORTS_BF16 else "half"
 if CREDIT_SAVER_MODE or vram_gb < 22:
     MODEL_ID = "Qwen/Qwen2.5-3B-Instruct"
-    MAX_MODEL_LEN = 4096
+    MAX_MODEL_LEN = 8192
     SWEEP_CONCURRENCIES = (1, 8, 24)
     SWEEP_REQS = 16
     SWEEP_MAX_TOKENS = 64
@@ -277,8 +277,9 @@ else:
 # Speedups that directly save GPU credits:
 # 1. Multi-Gbps Rust Hugging Face downloader
 os.environ["HF_HUB_ENABLE_HF_TRANSFER"] = "1"
-# 2. Avoid 3-4 min cold FlashInfer JIT compilation on A100/H100 (saves ~1 CU per cold runtime!)
+# 2. Skip 3-4 min cold FlashInfer attention + sampler JIT compilation on first boot!
 os.environ.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")
+os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")
 
 print("=" * 72)
 print(f"Python: {platform.python_version()} | PyTorch: {torch.__version__} | CUDA: {torch.version.cuda}")
@@ -504,14 +505,14 @@ SHARED_SYSTEM_DOCS = (
         f"Hopper FP8 Tensor Cores at 1979 TFLOPS dense, and 900 GB/s NVLink 4.0. "
         f"PagedAttention partitions KV cache into fixed blocks to eliminate internal "
         f"fragmentation and enable copy-on-write prefix sharing across concurrent sequences."
-        for i in range(1, 55)
+        for i in range(1, 28)
     )
 )
 
 LONG_CONTEXT_FILLER = "\\n".join(
     f"Log line {i:04d}: cluster=h100-prod node=gpu-{i%8} step={i*10} "
     f"kv_blocks_used={120 + (i % 50)} prefill_tokens={512 + (i % 256)} status=OK"
-    for i in range(1, 120)
+    for i in range(1, 65)
 )
 
 
@@ -964,6 +965,8 @@ async def run_sweep(
                 f"KV peak={tel['kv_cache_peak_pct']:4.1f}% | APC={tel['prefix_cache_hit_rate_pct']:4.1f}%{gpu_str} | "
                 f"SLO={'PASS' if slo_pass else 'FAIL'}"
             )
+            if errs:
+                print(f"       [WARN] {len(errs)}/{len(res)} requests failed! Sample error: {errs[0].error}")
 
     report = {
         "timestamp_utc": datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ"),

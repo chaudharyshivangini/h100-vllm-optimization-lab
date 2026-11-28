@@ -42,8 +42,19 @@ _\*Reference A100 cloud pricing (\$2.20/hr). SLOs: `TTFT p95 <= 500 ms`, `TPOT p
 
 **Key Production Systems Findings (Run 001):**
 - **Roofline Validation:** `C = 1` TPOT of `10.2 ms` measured `1.49 TB/s` effective HBM bandwidth (**73.2% MBU** of A100's 2.04 TB/s peak). Scaling to `C = 32` delivered **25.4× throughput** and **25.4× lower cost per 1M goodput tokens** (`$6.31 → $0.25`) while adding only `+1.2 ms` to TPOT — proving $C = 32 \ll B^* = 153$ remains memory-bandwidth-bound (`12.0% MFU`).
-- **Cold-Start JIT Remediation:** Diagnosed a `262.6s` cold boot caused by first-run `flashinfer.jit` compilation; switching to `VLLM_ATTENTION_BACKEND=FLASH_ATTN` + `uv` + `hf_transfer` reduced startup overhead by **>4×**.
+- **Cold-Start JIT Remediation:** Diagnosed a `262.6s` cold boot caused by first-run `flashinfer.jit` compilation; switching to `VLLM_ATTENTION_BACKEND=FLASH_ATTN` + `VLLM_USE_FLASHINFER_SAMPLER=0` + `uv` + `hf_transfer` eliminates cold JIT stalls.
 - **Tail-Latency Attribution:** Isolated a `4.2×` decode stutter (`ITL p99 = 47.4 ms` vs `TPOT p95 = 11.4 ms`) caused by unchunked prefills stalling active decode batches — directly targeted by Experiment `02_chunked_prefill`.
+
+### Run 002 — Native FP8 Weights + FP8 KV Cache Ablation on `NVIDIA L4` (`Qwen/Qwen2.5-3B-Instruct`, Ada `SM89`)
+
+![NVIDIA L4 BF16 vs FP8 Scaling Curves](benchmarks/assets/run002_l4/l4_plot_1.png)
+
+| Experiment (`C = 24`, `balanced_chat`) | Output tok/s | vs Baseline | TTFT p95 | TPOT p95 | ITL p99 | KV Peak % | Est. Cost / 1M Goodput\* | E2E Correctness & SLO |
+| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
+| `00_baseline_bf16` | 763.8 | baseline | 199.8 ms | 28.6 ms *(80% MBU at C=1)* | 38.7 ms | 0.9% | \$0.29 | **PASS (4/4)** |
+| `05_fp8_weights_and_kv` | **1,154.9** | **+51.2%** | **153.3 ms** (`-23%`) | **18.2 ms** (`-36%`) | **22.9 ms** (`-41%`) | **0.4%** (`-56%`) | **\$0.19** (`-34%`) | **PASS (4/4)** |
+
+_\*Reference L4 cloud pricing (\$0.80/hr). Entire 4-experiment Colab session ran in `12.5 min` (`1.00 CU`) and auto-disconnected via `CreditGuard` (`0 CU/hr` idle waste). Full post-mortem in [Run 002](benchmarks/runs/2026-11-28_l4_24gb_fp8_ablation.md)._
 
 ---
 
