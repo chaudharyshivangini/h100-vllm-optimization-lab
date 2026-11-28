@@ -41,7 +41,11 @@ def format_delta(base: float, curr: float, lower_is_better: bool = True) -> str:
     return f"{sign}{pct:.1f}% ({marker})"
 
 
-def compare_reports(paths: list[Path], target_concurrency: int | None = None) -> str:
+def compare_reports(
+    paths: list[Path],
+    target_concurrency: int | None = None,
+    gpu_usd_per_hr: float = 3.50,
+) -> str:
     reports = [json.loads(p.read_text(encoding="utf-8")) for p in paths]
     # Sort so baseline (00_*) appears first
     reports.sort(key=lambda r: (r["experiment"], r["workload"], r["timestamp_utc"]))
@@ -51,7 +55,10 @@ def compare_reports(paths: list[Path], target_concurrency: int | None = None) ->
     for rep in reports:
         by_workload.setdefault(rep["workload"], []).append(rep)
 
-    lines: list[str] = ["# H100 + vLLM Optimization Comparison Report\n"]
+    lines: list[str] = [
+        "# H100 + vLLM Optimization Comparison Report\n",
+        f"_Unit economics assume `${gpu_usd_per_hr:.2f}/hr` GPU cost (override with `--gpu-usd-per-hr`)._\n",
+    ]
 
     for workload, group in by_workload.items():
         lines.append(f"## Workload: `{workload}`\n")
@@ -62,9 +69,9 @@ def compare_reports(paths: list[Path], target_concurrency: int | None = None) ->
 
         header = (
             "| Experiment | Out tok/s | vs Base | TTFT p95 (ms) | TPOT p95 (ms) | "
-            "ITL p99 (ms) | KV Peak % | APC Hit % | Goodput | SLO |"
+            "ITL p99 (ms) | KV Peak % | APC Hit % | Goodput | $/1M Goodput | SLO |"
         )
-        sep = "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
+        sep = "| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |"
         lines.extend([header, sep])
 
         base_level: dict[str, Any] | None = None
@@ -86,11 +93,13 @@ def compare_reports(paths: list[Path], target_concurrency: int | None = None) ->
 
             tel = level["telemetry"]
             slo_badge = "PASS" if level["slo_pass"] else "FAIL"
+            t_good = level["output_throughput_tps"] * (level["goodput_pct"] / 100.0)
+            usd_per_1m = f"${(gpu_usd_per_hr * 1e6) / (3600.0 * t_good):.2f}" if t_good > 0 else "inf"
             lines.append(
                 f"| `{rep['experiment']}` | {level['output_throughput_tps']:.1f} | {delta_str} | "
                 f"{level['ttft_ms']['p95']:.1f} | {level['tpot_ms']['p95']:.1f} | "
                 f"{level['itl_ms']['p99']:.1f} | {tel['kv_cache_peak_pct']:.1f}% | "
-                f"{tel['prefix_cache_hit_rate_pct']:.1f}% | {level['goodput_pct']:.1f}% | {slo_badge} |"
+                f"{tel['prefix_cache_hit_rate_pct']:.1f}% | {level['goodput_pct']:.1f}% | {usd_per_1m} | {slo_badge} |"
             )
             diagnostics.append((rep["experiment"], diagnose_level(level)))
 
@@ -106,10 +115,11 @@ def main() -> None:
     parser = argparse.ArgumentParser(description="Compare vLLM benchmark JSON reports.")
     parser.add_argument("files", nargs="+", type=Path, help="Benchmark JSON files to compare")
     parser.add_argument("--concurrency", type=int, default=None, help="Specific concurrency level to compare")
+    parser.add_argument("--gpu-usd-per-hr", type=float, default=3.50, help="Reference GPU $/hr for $/1M goodput tok")
     parser.add_argument("--out", type=Path, default=None, help="Optional path to write Markdown report")
     args = parser.parse_args()
 
-    md = compare_reports(args.files, target_concurrency=args.concurrency)
+    md = compare_reports(args.files, target_concurrency=args.concurrency, gpu_usd_per_hr=args.gpu_usd_per_hr)
     print(md)
     if args.out is not None:
         args.out.write_text(md, encoding="utf-8")

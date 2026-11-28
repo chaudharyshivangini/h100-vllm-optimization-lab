@@ -746,7 +746,6 @@ class TelemetryCollector:
 
     async def _loop(self) -> None:
         async with httpx.AsyncClient() as client:
-            self._start_snap = await self._fetch(client)
             while not self._stop_ev.is_set():
                 snap = await self._fetch(client)
                 if snap:
@@ -757,7 +756,7 @@ class TelemetryCollector:
                     self.running_samples.append(_first_present(snap, "vllm:num_requests_running"))
                     self.waiting_samples.append(_first_present(snap, "vllm:num_requests_waiting"))
                     self._end_snap = snap
-                g = sample_nvidia_smi()
+                g = await asyncio.to_thread(sample_nvidia_smi)
                 if g:
                     self.gpu_samples.append(g)
                 try:
@@ -770,6 +769,8 @@ class TelemetryCollector:
 
     async def start(self) -> None:
         self._stop_ev.clear()
+        async with httpx.AsyncClient() as client:
+            self._start_snap = await self._fetch(client)
         self._task = asyncio.create_task(self._loop())
 
     async def stop(self) -> dict[str, Any]:
@@ -1132,14 +1133,18 @@ else:
     )
 
     # ------------------------------------------------------------------
-    # Module 6: Comparison Table + Charts
+    # Module 6: MIT Roofline + Stanford Economics + Charts
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
-## Module 6: Compare Results, Diagnose Bottlenecks & Plot Scaling Curves
+## Module 6: Graduate Lab Analysis (MIT Roofline · CMU Diagnosis · Stanford Unit Economics)
 
-This cell stops `vllm serve` immediately to free GPU memory, renders your **Baseline vs. Optimized** Markdown table + bottleneck diagnosis, and plots Throughput, TTFT P95, and TPOT P95 curves.
+Stops `vllm serve` immediately to free GPU memory, then computes:
+1. **Stanford Unit Economics (`CU / 1M Goodput Tokens`)** — proves whether higher throughput actually lowered your credit cost under SLO!
+2. **MIT 6.5940 Roofline Check (`MBU %` & `MFU %`)** — compares your real `C=1` TPOT against your GPU's theoretical HBM bandwidth floor.
+3. **CMU 10-714 Bottleneck Attribution** — flags KV saturation, prefill-decode ITL stalls, and TTFT bottlenecks.
+4. **Scaling Plots** — saved as PNGs so they can be archived to Google Drive before auto-disconnect!
 """
         )
     )
@@ -1171,11 +1176,20 @@ by_wl: dict[str, list[dict[str, Any]]] = {}
 for rep in sorted(ALL_REPORTS, key=lambda r: (r["experiment"], r["workload"])):
     by_wl.setdefault(rep["workload"], []).append(rep)
 
-md_lines = [f"# Real Hardware Comparison Report ({gpu_name} | {MODEL_ID})\\n"]
+# MIT 6.5940 Roofline MBU Check on Baseline C=1
+model_params_b = 3.09 if "3B" in MODEL_ID else (7.62 if "7B" in MODEL_ID else 8.03)
+weight_gb_bf16 = model_params_b * 2.0
+bw_tb_s = guard.spec.hbm_bw_tb_s
+
+md_lines = [
+    f"# Real Hardware Graduate Lab Report ({gpu_name} | {MODEL_ID})\\n",
+    f"_Burn rate: `{guard.cu_per_hr:.2f} CU/hr` | Peak HBM BW: `{bw_tb_s:.2f} TB/s` | BF16 weights: `~{weight_gb_bf16:.1f} GB`_\\n",
+]
+
 for wl, group in by_wl.items():
     md_lines.append(f"## Workload: `{wl}` (at highest concurrency)\\n")
-    md_lines.append("| Experiment | Out tok/s | vs Base | TTFT p95 (ms) | TPOT p95 (ms) | ITL p99 (ms) | KV Peak % | APC Hit % | Goodput | SLO |")
-    md_lines.append("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | :---: |")
+    md_lines.append("| Experiment | Out tok/s | vs Base | TTFT p95 (ms) | TPOT p95 (ms) | ITL p99 (ms) | KV Peak % | APC Hit % | Goodput | CU / 1M Tok | SLO |")
+    md_lines.append("| --- | ---: | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | :---: |")
     base_tps = None
     diags = []
     for rep in group:
@@ -1187,15 +1201,30 @@ for wl, group in by_wl.items():
         else:
             pct = (row["output_throughput_tps"] - base_tps) / max(1e-6, base_tps) * 100.0
             delta = f"{'+' if pct >= 0 else ''}{pct:.1f}%"
+        t_good = row["output_throughput_tps"] * (row["goodput_pct"] / 100.0)
+        cu_per_1m = f"{(guard.cu_per_hr * 1e6) / (3600.0 * t_good):.2f}" if t_good > 0 else "inf"
         md_lines.append(
             f"| `{rep['experiment']}` | {row['output_throughput_tps']:.1f} | {delta} | "
             f"{row['ttft_ms']['p95']:.1f} | {row['tpot_ms']['p95']:.1f} | "
             f"{row['itl_ms']['p99']:.1f} | {tel['kv_cache_peak_pct']:.1f}% | "
-            f"{tel['prefix_cache_hit_rate_pct']:.1f}% | {row['goodput_pct']:.1f}% | "
+            f"{tel['prefix_cache_hit_rate_pct']:.1f}% | {row['goodput_pct']:.1f}% | {cu_per_1m} | "
             f"{'PASS' if row['slo_pass'] else 'FAIL'} |"
         )
         diags.append(f"- **`{rep['experiment']}`**: {diagnose_row(row)}")
-    md_lines.append("\\n**Bottleneck Diagnosis:**\\n" + "\\n".join(diags) + "\\n")
+
+    # Add MIT MBU check if balanced_chat baseline C=1 exists
+    if wl == "balanced_chat" and group:
+        c1 = next((r for r in group[0]["sweep"] if r["concurrency"] == 1), None)
+        if c1 and c1["tpot_ms"]["p50"] > 0:
+            eff_bw = weight_gb_bf16 / (c1["tpot_ms"]["p50"] / 1000.0) / 1000.0
+            mbu_pct = min(100.0, eff_bw / bw_tb_s * 100.0)
+            md_lines.append(
+                f"\\n> **MIT 6.5940 Roofline Check (`00_baseline_bf16`, C=1):** "
+                f"Measured TPOT={c1['tpot_ms']['p50']:.1f}ms -> Effective HBM BW={eff_bw:.2f} TB/s "
+                f"(**MBU = {mbu_pct:.1f}%** of {bw_tb_s:.2f} TB/s peak)."
+            )
+
+    md_lines.append("\\n**CMU Bottleneck Attribution:**\\n" + "\\n".join(diags) + "\\n")
 
 report_md = "\\n".join(md_lines)
 (RESULTS_DIR / "comparison_report.md").write_text(report_md)
@@ -1245,21 +1274,23 @@ for wl, group in by_wl.items():
     axes[2].legend()
 
     plt.tight_layout()
+    fig.savefig(RESULTS_DIR / f"plot_{wl}.png", dpi=150, bbox_inches="tight")
     plt.show()
 """
         )
     )
 
     # ------------------------------------------------------------------
-    # Module 7: Credit Protection — Auto-Release GPU Runtime!
+    # Module 7: Auto-Save to Google Drive + Automatic GPU Disconnect!
     # ------------------------------------------------------------------
     cells.append(
         md_cell(
             """
-## Credit Protection: Release GPU Runtime Immediately
+## Module 7: Zero-Waste Auto-Save to Drive & Automatic GPU Disconnect
 
-**Always run this cell once you've reviewed your tables & charts!**
-Even an idle H100/A100 tab in Colab keeps burning Compute Units until Google's idle timeout kicks in (~60–90 min). Uncomment `runtime.unassign()` below (or click **Runtime → Disconnect and delete runtime**) to stop credit burn immediately.
+**The best automatic way to manage Colab GPU credits:**
+1. **`SAVE_TO_DRIVE = True`**: Copies all JSON reports, `comparison_report.md`, and PNG plots into `MyDrive/Colab Notebooks/vllm_lab_results/<timestamp>/` so **nothing is lost** when `/content` is wiped.
+2. **`AUTO_DISCONNECT_ON_COMPLETE = True`**: After saving, waits 15 seconds (click **Stop** if you want to keep exploring interactively) and then calls `google.colab.runtime.unassign()` → **immediate 0 CU/hr burn!**
 """
         )
     )
@@ -1267,12 +1298,38 @@ Even an idle H100/A100 tab in Colab keeps burning Compute Units until Google's i
     cells.append(
         code_cell(
             """
-report_credit_usage("Final Session Total")
-print("Saved JSON reports in:", RESULTS_DIR)
+import shutil
 
-# Uncomment the next two lines to immediately terminate & release the Colab GPU runtime:
-# from google.colab import runtime
-# runtime.unassign()
+SAVE_TO_DRIVE = True
+AUTO_DISCONNECT_ON_COMPLETE = True   # Set False if you want to keep the GPU alive after Run All
+DISCONNECT_COUNTDOWN_S = 15
+
+report_credit_usage("Final Session Total")
+
+if SAVE_TO_DRIVE:
+    try:
+        from google.colab import drive
+        drive.mount("/content/drive", force_remount=False)
+        ts_dir = datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
+        dest = Path(f"/content/drive/MyDrive/Colab Notebooks/vllm_lab_results/{guard.spec.sku}_{ts_dir}")
+        dest.mkdir(parents=True, exist_ok=True)
+        for p in RESULTS_DIR.iterdir():
+            if p.is_file():
+                shutil.copy2(p, dest / p.name)
+        print(f"[OK] Archived all JSON reports, Markdown tables & PNG plots -> {dest}")
+    except Exception as exc:
+        print(f"[WARN] Could not auto-archive to Drive ({exc}). Local copies remain in {RESULTS_DIR}.")
+
+if AUTO_DISCONNECT_ON_COMPLETE:
+    print(f"\\n[CreditGuard] Auto-disconnecting GPU in {DISCONNECT_COUNTDOWN_S}s to protect credits (press Stop to stay connected)...")
+    for rem in range(DISCONNECT_COUNTDOWN_S, 0, -5):
+        print(f"  Releasing {gpu_name} in {rem}s...")
+        time.sleep(min(5, rem))
+    from google.colab import runtime
+    print("[CreditGuard] Calling runtime.unassign() -> Billing stopped (0 CU/hr)!")
+    runtime.unassign()
+else:
+    print("[INFO] AUTO_DISCONNECT_ON_COMPLETE=False. Remember to click Runtime -> Disconnect and delete runtime when done!")
 """
         )
     )

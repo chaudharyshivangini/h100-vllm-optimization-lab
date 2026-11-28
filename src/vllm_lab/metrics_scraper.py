@@ -106,7 +106,6 @@ class TelemetryCollector:
 
     async def _loop(self) -> None:
         async with httpx.AsyncClient() as client:
-            self._start_snapshot = await self._fetch_prom(client)
             while not self._stop_event.is_set():
                 snap = await self._fetch_prom(client)
                 if snap:
@@ -123,7 +122,8 @@ class TelemetryCollector:
                     self.waiting_samples.append(_first_present(snap, "vllm:num_requests_waiting"))
                     self._end_snapshot = snap
 
-                gpu = sample_nvidia_smi()
+                # Offload blocking nvidia-smi subprocess so the async load generator never stalls
+                gpu = await asyncio.to_thread(sample_nvidia_smi)
                 if gpu is not None:
                     self.gpu_samples.append(gpu)
 
@@ -138,6 +138,9 @@ class TelemetryCollector:
 
     async def start(self) -> None:
         self._stop_event.clear()
+        # Await initial counter snapshot BEFORE load starts so short sweeps never skew deltas
+        async with httpx.AsyncClient() as client:
+            self._start_snapshot = await self._fetch_prom(client)
         self._task = asyncio.create_task(self._loop())
 
     async def stop(self) -> dict[str, Any]:
@@ -171,6 +174,9 @@ class TelemetryCollector:
         if self.gpu_samples:
             summary["gpu_sm_util_avg_pct"] = round(
                 sum(g["gpu_sm_util_pct"] for g in self.gpu_samples) / len(self.gpu_samples), 1
+            )
+            summary["gpu_mem_bw_util_avg_pct"] = round(
+                sum(g["gpu_mem_bw_util_pct"] for g in self.gpu_samples) / len(self.gpu_samples), 1
             )
             summary["gpu_mem_used_peak_gb"] = round(
                 max(g["gpu_mem_used_gb"] for g in self.gpu_samples), 2
