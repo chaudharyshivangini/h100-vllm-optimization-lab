@@ -473,7 +473,7 @@ def make_heavy_prompts(n: int, long_context: bool = False) -> list[list[dict[str
         if long_context:
             body = "\\n".join(
                 f"Metric {i:03d}-{j:03d}: node=g4-blackwell sm120_util={85 + (j%15)}% gddr7_bw=1600GBs kv_page={((i*19+j*7)%2048)} ok=1"
-                for j in range(1, 50)
+                for j in range(1, 95)
             )
             prompts.append([
                 {"role": "system", "content": "Summarize GPU cluster telemetry concisely."},
