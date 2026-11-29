@@ -11,9 +11,28 @@ Designed around **first-principles GPU systems engineering** (roofline MBU/MFU a
 
 ---
 
-## Headline Verified Hardware Results
+## Headline Verified Hardware Results (4 NVIDIA GPU Generations)
 
 > Full reproducible logs, hardware fingerprints, and systems post-mortems live in **[benchmarks/README.md](benchmarks/README.md)**.
+
+### Run 004 (Flagship) — `14B` Roofline, KV-Thrashing Rescue & `15×` RAG Speedup on `NVIDIA RTX PRO 6000 Blackwell 96 GB` (Colab G4, `SM120`)
+
+![Blackwell G4 Shared Prefix RAG 15x Throughput Staircase](benchmarks/assets/run004_g4_blackwell/g4_shared_prefix_rag.png)
+![Blackwell G4 Compute and KV Stress Thrashing Rescue](benchmarks/assets/run004_g4_blackwell/g4_compute_kv_stress.png)
+
+| Workload (`C = 128`, `Qwen/Qwen2.5-14B-Instruct`) | Experiment | Output tok/s | vs Baseline | TTFT p95 | TPOT p95 | **ITL p99** | **KV Peak %** | Goodput / SLO |
+| --- | --- | ---: | :---: | ---: | ---: | ---: | ---: | :---: |
+| **`balanced_chat`** | `00_baseline_bf16` | 3,971.2 | baseline | 595.9 ms | 29.6 ms *(85.6% MBU at C=1)* | 30.2 ms | 5.9% | 37.5% (FAIL) |
+| **`balanced_chat`** | `05_fp8_weights_and_kv` | **7,221.7** | **+81.9%** | **315.9 ms** | **16.2 ms** (`12.4ms` C=1) | **17.5 ms** | **2.2%** | **100.0% (PASS)** |
+| **`compute_kv_stress`** | `00_baseline_bf16` | 286.1 | baseline | 37.4 s | 294.3 ms | 611.7 ms | **99.8% (THRASH)** | 0.0% (FAIL) |
+| **`compute_kv_stress`** | `05_fp8_weights_and_kv` | **933.4** | **+226.2% (3.26×)** | **9.1 s** (`4.1×`) | **114.0 ms** (`2.6×`) | **224.0 ms** | **52.7% (0 preempt)** | 0.0% (558W) |
+| **`mixed_long_prefill`** | `00_baseline_bf16` | 1,025.2 | baseline | 7.46 s | 149.5 ms | 490.3 ms | 35.5% | 0.0% |
+| **`mixed_long_prefill`** | `02_chunked_prefill` | 961.8 | `-6.2%` | 8.25 s | 150.0 ms | **198.8 ms (`-59.5%`)** | 31.4% | 0.0% |
+| **`shared_prefix_rag`** | `00_baseline_bf16` | 190.1 | baseline | 25.6 s | 637.8 ms | 677.6 ms | 86.4% | 0.0% |
+| **`shared_prefix_rag`** | `03_prefix_caching` (`APC=97.6%`) | 1,500.3 | **+689.2% (7.9×)** | **989 ms** (`25.9×`) | **60.4 ms** (`10.6×`) | 220.2 ms | **5.9%** (`14.6×` less) | 0.0% |
+| **`shared_prefix_rag`** | `05_fp8_weights_and_kv` (`APC=97.6%`) | **2,857.1** | **+1,402.9% (15.0×!)** | **561 ms (`45.6×`!)** | **33.1 ms (`19.3×`!)** | **146.0 ms** | **2.4% (`36.0×` less!)** | **58.6%** |
+
+_Entire 13.7-minute Blackwell G4 session passed **4/4 E2E correctness guardrails** on BF16 & FP8, archived all JSONs/charts to Drive, and auto-disconnected (`0 CU/hr` idle waste). Full analysis in [Run 004](benchmarks/runs/2026-11-29_g4_blackwell_96gb_14b_roofline.md)._
 
 ### Run 001 — Baseline BF16 on `NVIDIA A100-SXM4-80GB` (`Qwen/Qwen2.5-7B-Instruct`, vLLM `0.34.0`)
 
