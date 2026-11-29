@@ -56,6 +56,19 @@ _\*Reference A100 cloud pricing (\$2.20/hr). SLOs: `TTFT p95 <= 500 ms`, `TPOT p
 
 _\*Reference L4 cloud pricing (\$0.80/hr). Entire 4-experiment Colab session ran in `12.5 min` (`1.00 CU`) and auto-disconnected via `CreditGuard` (`0 CU/hr` idle waste). Full post-mortem in [Run 002](benchmarks/runs/2026-11-28_l4_24gb_fp8_ablation.md)._
 
+### Run 003 — Prefix Caching (`23.9×` TTFT) & Chunked Prefill (`-52%` ITL p99) on `Tesla T4` (`Qwen/Qwen2.5-3B-Instruct`, Turing `SM75`)
+
+![Tesla T4 Prefix Caching 23.9x TTFT and +675% Throughput](benchmarks/assets/run003_t4/t4_prefix_caching.png)
+
+| Workload & Experiment (`C = 16`) | APC Hit % | Output tok/s | vs Baseline | TTFT p95 | TPOT p95 | **ITL p99** | KV Peak % |
+| --- | :---: | ---: | :---: | ---: | ---: | ---: | ---: |
+| `shared_prefix_rag` — `00_baseline` | 0.0% | 16.7 | baseline | 32,222 ms | 1,374.7 ms | 2,193 ms | 25.6% |
+| `shared_prefix_rag` — `03_prefix_caching` | **97.7%** | **129.5** | **+675.4% (7.75×)** | **1,350 ms (`23.9×`)** | **103.6 ms (`13.3×`)** | **723 ms (`-67%`)** | **2.4% (`-91%`)** |
+| `mixed_long_prefill` — `00_baseline` | 0.0% | 70.6 | baseline | 10,097 ms | 228.5 ms | 2,552 ms | 7.7% |
+| `mixed_long_prefill` — `02_chunked_prefill` | 0.0% | 68.3 | `-3.3%` | 10,392 ms | 222.3 ms | **1,218 ms (`-52.3%`)** | 6.7% |
+
+_Entire 3-experiment T4 session cost **`0.37 CU`** (`11.3 min`), archived all artifacts to Drive, and auto-disconnected cleanly. Full post-mortem in [Run 003](benchmarks/runs/2026-11-29_t4_16gb_prefix_caching_chunked_prefill.md)._
+
 ---
 
 ## System Architecture
