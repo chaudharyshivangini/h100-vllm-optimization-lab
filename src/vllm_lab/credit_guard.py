@@ -28,10 +28,11 @@ class GpuSpec:
 
 
 COLAB_GPU_CATALOG: tuple[GpuSpec, ...] = (
-    GpuSpec("T4",   16, (7, 5), False, False, 1.96, 0.32),
-    GpuSpec("L4",   24, (8, 9), True,  True,  4.82, 0.30),
-    GpuSpec("A100", 80, (8, 0), True,  False, 11.77, 2.04),
-    GpuSpec("H100", 80, (9, 0), True,  True,  18.50, 3.35),
+    GpuSpec("T4",       16, (7, 5),  False, False, 1.96, 0.32),
+    GpuSpec("L4",       24, (8, 9),  True,  True,  4.82, 0.30),
+    GpuSpec("A100",     80, (8, 0),  True,  False, 11.77, 2.04),
+    GpuSpec("RTX PRO",  96, (12, 0), True,  True,  12.50, 1.60),
+    GpuSpec("H100",     80, (9, 0),  True,  True,  18.50, 3.35),
 )
 
 
@@ -40,6 +41,8 @@ def match_gpu_spec(gpu_name: str) -> GpuSpec:
     for spec in COLAB_GPU_CATALOG:
         if spec.sku in upper:
             return spec
+    if "BLACKWELL" in upper or "6000" in upper:
+        return GpuSpec("G4-Blackwell", 96, (12, 0), True, True, 12.50, 1.60)
     return GpuSpec(gpu_name, 16, (8, 0), True, False, 8.0, 1.0)
 
 

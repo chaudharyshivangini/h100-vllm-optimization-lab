@@ -140,10 +140,11 @@ class GpuSpec:
 
 
 COLAB_GPU_CATALOG = (
-    GpuSpec("T4",   16, (7, 5), False, False, 1.96, 0.32),
-    GpuSpec("L4",   24, (8, 9), True,  True,  4.82, 0.30),
-    GpuSpec("A100", 80, (8, 0), True,  False, 11.77, 2.04),
-    GpuSpec("H100", 80, (9, 0), True,  True,  18.50, 3.35),
+    GpuSpec("T4",       16, (7, 5),  False, False, 1.96, 0.32),
+    GpuSpec("L4",       24, (8, 9),  True,  True,  4.82, 0.30),
+    GpuSpec("A100",     80, (8, 0),  True,  False, 11.77, 2.04),
+    GpuSpec("RTX PRO",  96, (12, 0), True,  True,  12.50, 1.60),  # Colab G4: RTX PRO 6000 Blackwell (96GB GDDR7)
+    GpuSpec("H100",     80, (9, 0),  True,  True,  18.50, 3.35),
 )
 
 
@@ -174,6 +175,8 @@ class CreditGuard:
         for s in COLAB_GPU_CATALOG:
             if s.sku in up:
                 return s
+        if "BLACKWELL" in up or "6000" in up:
+            return GpuSpec("G4-Blackwell", 96, (12, 0), True, True, 12.50, 1.60)
         return GpuSpec(self.gpu_name, 16, (8, 0), True, False, 8.0, 1.0)
 
     @property
@@ -1310,10 +1313,15 @@ weight_gb_bf16 = model_params_b * 2.0
 bw_tb_s = guard.spec.hbm_bw_tb_s
 peak_bf16_tflops = (
     989.0 if "H100" in gpu_name.upper()
-    else (312.0 if "A100" in gpu_name.upper()
-          else (121.0 if "L4" in gpu_name.upper() else 65.0))
+    else (504.0 if ("BLACKWELL" in gpu_name.upper() or "RTX PRO" in gpu_name.upper() or "6000" in gpu_name.upper())
+          else (312.0 if "A100" in gpu_name.upper()
+                else (121.0 if "L4" in gpu_name.upper() else 65.0)))
 )
-peak_fp8_tflops = 1979.0 if "H100" in gpu_name.upper() else (242.0 if "L4" in gpu_name.upper() else peak_bf16_tflops)
+peak_fp8_tflops = (
+    1979.0 if "H100" in gpu_name.upper()
+    else (2000.0 if ("BLACKWELL" in gpu_name.upper() or "RTX PRO" in gpu_name.upper() or "6000" in gpu_name.upper())
+          else (242.0 if "L4" in gpu_name.upper() else peak_bf16_tflops))
+)
 
 md_lines = [
     f"# Real Hardware Graduate Lab Report ({gpu_name} | {MODEL_ID})\\n",
