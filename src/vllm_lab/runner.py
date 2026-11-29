@@ -15,6 +15,8 @@ import argparse
 import asyncio
 import json
 import math
+import os
+import subprocess
 import time
 from datetime import datetime, timezone
 from pathlib import Path
@@ -136,6 +138,21 @@ async def run_concurrency_level(
         "slo_pass": slo_pass,
         "telemetry": telemetry,
         "sample_errors": [r.error for r in err_reqs[:3]],
+        "drift_samples": [
+            {
+                "request_id": r.request_id,
+                "prompt": str(samples[idx].messages[-1].get("content", ""))[:240]
+                if idx < len(samples) and samples[idx].messages
+                else "",
+                "output_text": r.output_text,
+                "e2e_ms": round(r.e2e_ms, 2),
+                "prompt_tokens": r.prompt_tokens,
+                "output_tokens": r.output_tokens,
+                "finish_reason": r.finish_reason,
+                "error": r.error,
+            }
+            for idx, r in enumerate(results[:12])
+        ],
     }
 
 
@@ -190,6 +207,14 @@ async def run_benchmark(
             )
 
     # 4. Save report JSON
+    vllm_args: list[str] = []
+    if DEFAULT_CONFIG.exists():
+        try:
+            cfg_all = yaml.safe_load(DEFAULT_CONFIG.read_text(encoding="utf-8")) or {}
+            vllm_args = list(cfg_all.get("experiments", {}).get(experiment, {}).get("vllm_args", []))
+        except Exception:
+            vllm_args = []
+
     output_dir.mkdir(parents=True, exist_ok=True)
     ts = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
     out_path = output_dir / f"{experiment}__{workload}__{ts}.json"
@@ -200,13 +225,89 @@ async def run_benchmark(
         "workload": workload,
         "base_url": base_url,
         "model": model,
+        "vllm_args": vllm_args,
         "max_tokens": max_tokens,
         "slos": slos,
         "sweep": sweep_results,
     }
     out_path.write_text(json.dumps(report, indent=2), encoding="utf-8")
     print(f"[runner] Saved benchmark report -> {out_path}")
+    notify_driftguard(report, out_path)
     return out_path
+
+
+def notify_driftguard(report: dict[str, Any], report_path: Path) -> None:
+    """Automatically push every completed lab run into DriftGuard (HTTP API or sibling SQLite DB)."""
+    if os.environ.get("DRIFTGUARD_NOTIFY", "1").lower() in {"0", "false", "no"}:
+        return
+
+    payload = {
+        "source_key": f"{report_path.parent.name}/{report_path.name}:{int(report_path.stat().st_mtime)}",
+        "experiment": report["experiment"],
+        "workload": report["workload"],
+        "model": report["model"],
+        "vllm_args": report.get("vllm_args", []),
+        "vllm_version": os.environ.get("VLLM_VERSION", "lab"),
+        "gpu_name": os.environ.get("LAB_GPU_NAME", "vLLM-Lab"),
+        "endpoint_name": os.environ.get("DRIFTGUARD_ENDPOINT_NAME", "vllm-optimization-lab"),
+        "batches": [
+            {"concurrency": int(row["concurrency"]), "samples": row.get("drift_samples", [])}
+            for row in report.get("sweep", [])
+        ],
+    }
+
+    api_url = os.environ.get("DRIFTGUARD_API_URL", "http://127.0.0.1:8000").rstrip("/")
+    try:
+        resp = httpx.post(
+            f"{api_url}/api/integrations/vllm-lab/ingest",
+            json=payload,
+            timeout=5.0,
+        )
+        if resp.status_code == 200:
+            res = resp.json()
+            print(
+                f"[driftguard] Synced via API -> mode={res['tune_mode'].upper()} "
+                f"({int(res['sampling_rate']*100)}%) | D(t)={res['current_drift_index']:.3f} | "
+                f"dD/dt={res['current_velocity']:+.3f}"
+                + (f" | report={res['report_id']}" if res.get("report_id") else "")
+            )
+            return
+    except Exception:
+        pass
+
+    # Fallback: write directly into sibling DriftGuard repo's SQLite DB if present
+    dg_root = Path(os.environ.get("DRIFTGUARD_PROJECT_DIR", str(ROOT_DIR.parent / "inference-drift-guard")))
+    dg_python = dg_root / ".venv" / "bin" / "python3"
+    dg_db = dg_root / ".driftguard" / "driftguard.db"
+    if dg_python.exists():
+        script = (
+            "import asyncio, json, sys; "
+            "from driftguard.storage import DriftStorage; "
+            "from driftguard.lab_sync import LabRunPayload, LabSyncService; "
+            "svc = LabSyncService(DriftStorage(sys.argv[1])); "
+            "payload = LabRunPayload.model_validate(json.loads(sys.stdin.read())); "
+            "res = asyncio.run(svc.ingest_lab_run(payload)); "
+            "print(res.model_dump_json())"
+        )
+        try:
+            proc = subprocess.run(
+                [str(dg_python), "-c", script, str(dg_db)],
+                input=json.dumps(payload),
+                text=True,
+                capture_output=True,
+                timeout=15,
+                check=False,
+            )
+            if proc.returncode == 0 and proc.stdout.strip():
+                res = json.loads(proc.stdout.strip().splitlines()[-1])
+                print(
+                    f"[driftguard] Auto-synced to local DB -> mode={res['tune_mode'].upper()} "
+                    f"({int(res['sampling_rate']*100)}%) | D(t)={res['current_drift_index']:.3f} | "
+                    f"dD/dt={res['current_velocity']:+.3f}"
+                    + (f" | report={res['report_id']}" if res.get("report_id") else "")
+                )
+        except Exception:
+            pass
 
 
 def main() -> None:
