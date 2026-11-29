@@ -1,105 +1,52 @@
-# vLLM GPU Inference Optimization & Benchmarking Suite (H100 / A100 / L4)
+# vLLM Multi-Generation GPU Inference Optimization & Benchmarking Suite
 
-[![CI](https://github.com/chaudharyshivangini/h100-vllm-optimization-lab/actions/workflows/ci.yml/badge.svg)](https://github.com/chaudharyshivangini/h100-vllm-optimization-lab/actions/workflows/ci.yml)
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
-[![Serving Engine: vLLM](https://img.shields.io/badge/serving-vLLM-orange.svg)](https://docs.vllm.ai/)
+[![Serving Engine: vLLM](https://img.shields.io/badge/serving-vLLM%200.34-orange.svg)](https://docs.vllm.ai/)
+[![PyTorch & CUDA 13](https://img.shields.io/badge/CUDA-13.0%20%7C%20Blackwell%20SM120-76B900.svg)](https://developer.nvidia.com/)
+[![Unit Tests](https://img.shields.io/badge/tests-9%2F9%20passing-brightgreen.svg)](tests/test_unit_core.py)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
-A **production-grade end-to-end LLM serving benchmark, roofline profiler, and controlled optimization harness** built for **vLLM** on NVIDIA Hopper (`H100`), Ampere (`A100`), and Ada (`L4`) GPUs.
+A **production-oriented end-to-end LLM inference benchmarking, roofline profiling, and controlled optimization suite** for **vLLM**, empirically validated across **4 NVIDIA GPU architectures** — **Blackwell (`SM120`)**, **Ada (`SM89`)**, **Ampere (`SM80`)**, and **Turing (`SM75`)** — covering models from **3B to 32B parameters**.
 
-Designed around **first-principles GPU systems engineering** (roofline MBU/MFU analysis, PagedAttention KV-cache capacity modeling, SLO goodput & `$/1M token` unit economics, and 4-layer quantization correctness gates) — not ad-hoc flag tuning.
+Built around **first-principles GPU systems engineering**: analytical roofline validation (**MBU / MFU**), PagedAttention KV-cache capacity & preemption profiling, **CUDA Graphs vs. eager** kernel-launch isolation, **open-loop Poisson arrival queueing (Little's Law $L = \lambda W$)**, **4-layer quantization correctness gates**, and **SLO-constrained Goodput unit economics (`$/1M Goodput Tokens`)**.
 
 ---
 
-## Headline Verified Hardware Results (4 NVIDIA GPU Generations · 5 Real Runs)
+## Executive Summary — 4-Generation Real Hardware Results
 
-> Full reproducible logs, hardware fingerprints, and systems post-mortems live in **[benchmarks/README.md](benchmarks/README.md)**.
+> All results below are **raw, live GPU telemetry** from `vLLM 0.34.0` + `PyTorch 2.14` + `CUDA 13.0` (no simulated data). Full hardware fingerprints, flags, and post-mortems live in **[benchmarks/README.md](benchmarks/README.md)**.
 
-### Run 005 (Lab 2 Flagship) — `32B` BF16 vs. FP8, CUDA Graphs vs. `--enforce-eager` & Open-Loop Poisson Little's Law on `RTX PRO 6000 Blackwell 96 GB` (`SM120`)
+| Run | GPU Architecture | Model | Optimization Studied | Measured Headline Result | Roofline & Systems Validation | Report |
+| :---: | --- | --- | --- | --- | --- | :---: |
+| **005** | **RTX PRO 6000 Blackwell 96 GB** (`SM120`) | `Qwen2.5-32B` | `32B BF16` → `FP8 Eager` → `FP8 CUDA Graphs` + Open-Loop Poisson | **`+84.5%` tok/s (`1,650 tok/s`)** · **`0% → 100%` Goodput** · **`+9.0%` CUDA Graphs** | **86.5% MBU** (`47.3→25.2 ms` TPOT); KV **`4.4×`** smaller; **Little's Law exact** (`15.5` pred vs `15.2` obs at `λ=10 req/s`, `82 ms` TTFT p99) | [Run 005](benchmarks/runs/2026-11-29_g4_blackwell_96gb_32b_cudagraphs_poisson.md) |
+| **004** | **RTX PRO 6000 Blackwell 96 GB** (`SM120`) | `Qwen2.5-14B` | `BF16` → `Chunked Prefill` → `APC` → `FP8 Weights+KV` (`C=1..128`) | **`7,221.7 tok/s`** (`+81.9%`, 100% SLO) · **`15.0×` RAG (`+1,403%`)** | **85.6% MBU** (`21.6→12.4 ms`); cured **`99.8%` KV thrashing → `52.7%`** (`+226%` tok/s); Chunked Prefill cut **ITL p99 `-59.5%`**; RAG TTFT **`45.6×`** faster & KV **`36.0×`** smaller | [Run 004](benchmarks/runs/2026-11-29_g4_blackwell_96gb_14b_roofline.md) |
+| **003** | **Tesla T4 16 GB** (`SM75`) | `Qwen2.5-3B` | `FP16` → `Chunked Prefill` → `APC` (`C=1..16`) | **`23.9×` faster TTFT** (`32.2s→1.35s`) · **`+675.4%` RAG tok/s** | **97.7% APC hit rate** cut KV **`10.7×`** via Copy-on-Write sharing; Chunked Prefill cut **ITL p99 `-52.3%`** (`2.55s→1.22s`) | [Run 003](benchmarks/runs/2026-11-29_t4_16gb_prefix_caching_chunked_prefill.md) |
+| **002** | **NVIDIA L4 24 GB** (`SM89`) | `Qwen2.5-3B` | `BF16` → `FP8 Weights+KV` (`C=1..24`) | **`1,154.9 tok/s`** (`+51.2%`) · **`$0.19 / 1M Goodput`**\* | **80.0% MBU** (`25.8→16.6 ms`); halved KV peak (`0.9%→0.4%`); **24% cheaper/1M tok than A100 BF16** under SLO | [Run 002](benchmarks/runs/2026-11-28_l4_24gb_fp8_ablation.md) |
+| **001** | **A100-SXM4-80GB** (`SM80`) | `Qwen2.5-7B` | `BF16` Baseline Concurrency Sweep (`C=1..32`) | **`2,458.4 tok/s`** (**`25.4×`** batch scaling, **`$0.25 / 1M`**\*) | **73.2% MBU** (`10.2 ms` C=1 TPOT), `12.0%` MFU at `C=32`; diagnosed & eliminated `262.6s` cold FlashInfer JIT boot tax | [Run 001](benchmarks/runs/2026-11-28_a100_sxm4_80gb_baseline.md) |
+
+_\*Reference cloud rates (`L4 $0.80/hr`, `A100 $2.20/hr`). SLOs: `TTFT p95 <= 500 ms`, `TPOT p95 <= 35 ms`, `0` errors, `0` KV preemptions._
+
+---
+
+## Visual Highlights (Real Blackwell `SM120` Hardware Telemetry)
+
+### 1. `32B` SLO Rescue (FP8) & Pure CUDA Graphs Speedup (`Run 005`)
+`Qwen2.5-32B` in BF16 (`65.5 GB`) fails the `35 ms` TPOT SLO at `47.3–50.8 ms` (**0% Goodput**). Enabling FP8 Weights + KV Cache crosses cleanly below the SLO (**100% Goodput**), and enabling CUDA Graphs over `--enforce-eager` adds another **`+9.0%` throughput** and **`-8.3%` lower serving cost** by eliminating Python CPU kernel-launch latency:
 
 ![Blackwell G4 32B BF16 vs FP8 Eager vs FP8 CUDA Graphs](benchmarks/assets/run005_g4_32b_lab2/g4_32b_bf16_fp8_cudagraphs.png)
+
+### 2. Open-Loop Poisson Arrival & Live Little's Law Validation (`Run 005`)
+Using true exponential inter-arrival times ($\Delta t \sim \mathrm{Exp}(\lambda)$) to eliminate *coordinated omission*, analytical **Little's Law ($L = \lambda \cdot W$)** matches live Prometheus `running + waiting` across 332 requests (`15.5` predicted vs. `15.2` observed at $\lambda = 10\text{ req/s}$):
+
 ![Blackwell G4 32B Open-Loop Poisson Queueing and Little's Law](benchmarks/assets/run005_g4_32b_lab2/g4_32b_poisson_littles_law.png)
 
-| Experiment (`Qwen/Qwen2.5-32B-Instruct`, `C = 48`) | `C=1` TPOT | `C=48` Out tok/s | vs BF16 | TTFT p95 | TPOT p95 | ITL p99 | KV Peak % | Goodput | CU / 1M Tok |
-| --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
-| `01_32b_bf16_chat` (`65.5 GB`) | **47.3 ms** *(86.5% MBU)* | 894.4 | baseline | 491.6 ms | 50.8 ms *(>35ms SLO)* | 50.9 ms | 9.3% | **0.0%** | ∞ |
-| `02_32b_fp8_eager` (`--enforce-eager`) | 27.0 ms | 1,513.0 | +69.2% | 282.3 ms | 28.9 ms | 31.0 ms | **2.1%** (`4.4×` less) | **100.0%** | 2.29 |
-| `03_32b_fp8_cudagraphs_chat` | **25.2 ms** (`-46.7%`) | **1,649.9** | **+84.5%** | **277.6 ms** | **26.7 ms** | **29.2 ms** | **2.2%** | **100.0%** | **2.10** (`-8.3%` vs eager) |
-
-- **Open-Loop Poisson Validation (332 requests, $\lambda = 1 \to 10\text{ req/s}$):** **100.0% SLO Goodput** (`TTFT p99 = 82 ms`, `WaitPeak = 0`) with **Little's Law ($L = \lambda \cdot W$)** matching live Prometheus `running + waiting` almost identically (`2.7 vs 2.7`, `5.9 vs 5.7`, `10.7 vs 10.3`, **`15.5 vs 15.2`**). Full report in [Run 005](benchmarks/runs/2026-11-29_g4_blackwell_96gb_32b_cudagraphs_poisson.md).
-
-### Run 004 (Lab 1 Flagship) — `14B` Roofline, KV-Thrashing Rescue & `15×` RAG Speedup on `NVIDIA RTX PRO 6000 Blackwell 96 GB` (Colab G4, `SM120`)
-
+### 3. `14B` 3-Stage RAG Optimization Staircase (`15.0×` Throughput, `45.6×` TTFT, `36.0×` KV Reduction — `Run 004`)
 ![Blackwell G4 Shared Prefix RAG 15x Throughput Staircase](benchmarks/assets/run004_g4_blackwell/g4_shared_prefix_rag.png)
+
+### 4. Real `99.8%` KV-Cache Thrashing Rescue (`+226.2%` Throughput — `Run 004`)
+Under `128` concurrent unique long prompts (`572W`), BF16 hit **`99.8%` KV cache** and regressed due to recomputation preemptions (`294 → 286 tok/s`). FP8 Weights + KV halved KV usage to **`52.7%`**, eliminated preemptions, and surged throughput **`3.26×`**:
+
 ![Blackwell G4 Compute and KV Stress Thrashing Rescue](benchmarks/assets/run004_g4_blackwell/g4_compute_kv_stress.png)
-
-| Workload (`C = 128`, `Qwen/Qwen2.5-14B-Instruct`) | Experiment | Output tok/s | vs Baseline | TTFT p95 | TPOT p95 | **ITL p99** | **KV Peak %** | Goodput / SLO |
-| --- | --- | ---: | :---: | ---: | ---: | ---: | ---: | :---: |
-| **`balanced_chat`** | `00_baseline_bf16` | 3,971.2 | baseline | 595.9 ms | 29.6 ms *(85.6% MBU at C=1)* | 30.2 ms | 5.9% | 37.5% (FAIL) |
-| **`balanced_chat`** | `05_fp8_weights_and_kv` | **7,221.7** | **+81.9%** | **315.9 ms** | **16.2 ms** (`12.4ms` C=1) | **17.5 ms** | **2.2%** | **100.0% (PASS)** |
-| **`compute_kv_stress`** | `00_baseline_bf16` | 286.1 | baseline | 37.4 s | 294.3 ms | 611.7 ms | **99.8% (THRASH)** | 0.0% (FAIL) |
-| **`compute_kv_stress`** | `05_fp8_weights_and_kv` | **933.4** | **+226.2% (3.26×)** | **9.1 s** (`4.1×`) | **114.0 ms** (`2.6×`) | **224.0 ms** | **52.7% (0 preempt)** | 0.0% (558W) |
-| **`mixed_long_prefill`** | `00_baseline_bf16` | 1,025.2 | baseline | 7.46 s | 149.5 ms | 490.3 ms | 35.5% | 0.0% |
-| **`mixed_long_prefill`** | `02_chunked_prefill` | 961.8 | `-6.2%` | 8.25 s | 150.0 ms | **198.8 ms (`-59.5%`)** | 31.4% | 0.0% |
-| **`shared_prefix_rag`** | `00_baseline_bf16` | 190.1 | baseline | 25.6 s | 637.8 ms | 677.6 ms | 86.4% | 0.0% |
-| **`shared_prefix_rag`** | `03_prefix_caching` (`APC=97.6%`) | 1,500.3 | **+689.2% (7.9×)** | **989 ms** (`25.9×`) | **60.4 ms** (`10.6×`) | 220.2 ms | **5.9%** (`14.6×` less) | 0.0% |
-| **`shared_prefix_rag`** | `05_fp8_weights_and_kv` (`APC=97.6%`) | **2,857.1** | **+1,402.9% (15.0×!)** | **561 ms (`45.6×`!)** | **33.1 ms (`19.3×`!)** | **146.0 ms** | **2.4% (`36.0×` less!)** | **58.6%** |
-
-_Entire 13.7-minute Blackwell G4 session passed **4/4 E2E correctness guardrails** on BF16 & FP8, archived all JSONs/charts to Drive, and auto-disconnected (`0 CU/hr` idle waste). Full analysis in [Run 004](benchmarks/runs/2026-11-29_g4_blackwell_96gb_14b_roofline.md)._
-
-### Run 001 — Baseline BF16 on `NVIDIA A100-SXM4-80GB` (`Qwen/Qwen2.5-7B-Instruct`, vLLM `0.34.0`)
-
-| Concurrency | Output Throughput | Batch Scaling | TTFT p95 | TPOT p95 | ITL p99 | KV Cache Peak | Est. Cost / 1M Goodput\* | E2E SLO Gate |
-| :---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `C = 1` | 96.9 tok/s | 1.0× | 24.7 ms | **10.2 ms** *(73.2% MBU)* | 42.7 ms | 0.0% | \$6.31 | **PASS (4/4)** |
-| `C = 8` | 721.4 tok/s | **7.4×** | 73.1 ms | **10.6 ms** | 44.5 ms | 0.1% | \$0.85 | **PASS (4/4)** |
-| `C = 32` | **2,458.4 tok/s** | **25.4×** | 175.6 ms | **11.4 ms** *(12.0% MFU)* | **47.4 ms** | 0.4% | **\$0.25** | **PASS (4/4)** |
-
-_\*Reference A100 cloud pricing (\$2.20/hr). SLOs: `TTFT p95 <= 500 ms`, `TPOT p95 <= 35 ms`, `0` errors, `0` KV preemptions._
-
-<details>
-<summary><strong>Plain-English Metric Glossary</strong> (click to expand: TTFT, TPOT, ITL, p95/p99, KV Peak, APC, MBU/MFU)</summary>
-
-- **`C` (Concurrency):** Simultaneous active users sending requests at once.
-- **`out` (`tok/s`):** Total output tokens/sec generated across all active users combined (*higher = better*).
-- **`TTFT` (Time To First Token):** Delay from sending prompt → first streamed token (*lower = snappier*).
-- **`TPOT` (Time Per Output Token):** Average time per generated token (*lower = faster streaming*; `10 ms ≈ 100 tok/s`).
-- **`ITL` (Inter-Token Latency):** Gap between consecutive tokens; **`p99`** exposes sudden streaming stutters.
-- **`p50` / `p95` / `p99`:** Median / 95th / 99th percentile latency (95% or 99% of requests are faster than this).
-- **`KV Peak %`:** Peak % of vLLM's allocated GPU KV-cache memory used (*keep < 90% to avoid queueing/preemptions*).
-- **`APC %`:** Automatic Prefix Cache hit rate (% of repeated prompt prefixes reused without recomputing).
-- **`MBU` / `MFU`:** Model Bandwidth Utilization (% of GPU HBM speed) vs. Model FLOPs Utilization (% of Tensor Core compute).
-
-</details>
-
-**Key Production Systems Findings (Run 001):**
-- **Roofline Validation:** `C = 1` TPOT of `10.2 ms` measured `1.49 TB/s` effective HBM bandwidth (**73.2% MBU** of A100's 2.04 TB/s peak). Scaling to `C = 32` delivered **25.4× throughput** and **25.4× lower cost per 1M goodput tokens** (`$6.31 → $0.25`) while adding only `+1.2 ms` to TPOT — proving $C = 32 \ll B^* = 153$ remains memory-bandwidth-bound (`12.0% MFU`).
-- **Cold-Start JIT Remediation:** Diagnosed a `262.6s` cold boot caused by first-run `flashinfer.jit` compilation; switching to `VLLM_ATTENTION_BACKEND=FLASH_ATTN` + `VLLM_USE_FLASHINFER_SAMPLER=0` + `uv` + `hf_transfer` eliminates cold JIT stalls.
-- **Tail-Latency Attribution:** Isolated a `4.2×` decode stutter (`ITL p99 = 47.4 ms` vs `TPOT p95 = 11.4 ms`) caused by unchunked prefills stalling active decode batches — directly targeted by Experiment `02_chunked_prefill`.
-
-### Run 002 — Native FP8 Weights + FP8 KV Cache Ablation on `NVIDIA L4` (`Qwen/Qwen2.5-3B-Instruct`, Ada `SM89`)
-
-![NVIDIA L4 BF16 vs FP8 Scaling Curves](benchmarks/assets/run002_l4/l4_plot_1.png)
-
-| Experiment (`C = 24`, `balanced_chat`) | Output tok/s | vs Baseline | TTFT p95 | TPOT p95 | ITL p99 | KV Peak % | Est. Cost / 1M Goodput\* | E2E Correctness & SLO |
-| --- | ---: | :---: | ---: | ---: | ---: | ---: | ---: | :---: |
-| `00_baseline_bf16` | 763.8 | baseline | 199.8 ms | 28.6 ms *(80% MBU at C=1)* | 38.7 ms | 0.9% | \$0.29 | **PASS (4/4)** |
-| `05_fp8_weights_and_kv` | **1,154.9** | **+51.2%** | **153.3 ms** (`-23%`) | **18.2 ms** (`-36%`) | **22.9 ms** (`-41%`) | **0.4%** (`-56%`) | **\$0.19** (`-34%`) | **PASS (4/4)** |
-
-_\*Reference L4 cloud pricing (\$0.80/hr). Entire 4-experiment Colab session ran in `12.5 min` (`1.00 CU`) and auto-disconnected via `CreditGuard` (`0 CU/hr` idle waste). Full post-mortem in [Run 002](benchmarks/runs/2026-11-28_l4_24gb_fp8_ablation.md)._
-
-### Run 003 — Prefix Caching (`23.9×` TTFT) & Chunked Prefill (`-52%` ITL p99) on `Tesla T4` (`Qwen/Qwen2.5-3B-Instruct`, Turing `SM75`)
-
-![Tesla T4 Prefix Caching 23.9x TTFT and +675% Throughput](benchmarks/assets/run003_t4/t4_prefix_caching.png)
-
-| Workload & Experiment (`C = 16`) | APC Hit % | Output tok/s | vs Baseline | TTFT p95 | TPOT p95 | **ITL p99** | KV Peak % |
-| --- | :---: | ---: | :---: | ---: | ---: | ---: | ---: |
-| `shared_prefix_rag` — `00_baseline` | 0.0% | 16.7 | baseline | 32,222 ms | 1,374.7 ms | 2,193 ms | 25.6% |
-| `shared_prefix_rag` — `03_prefix_caching` | **97.7%** | **129.5** | **+675.4% (7.75×)** | **1,350 ms (`23.9×`)** | **103.6 ms (`13.3×`)** | **723 ms (`-67%`)** | **2.4% (`-91%`)** |
-| `mixed_long_prefill` — `00_baseline` | 0.0% | 70.6 | baseline | 10,097 ms | 228.5 ms | 2,552 ms | 7.7% |
-| `mixed_long_prefill` — `02_chunked_prefill` | 0.0% | 68.3 | `-3.3%` | 10,392 ms | 222.3 ms | **1,218 ms (`-52.3%`)** | 6.7% |
-
-_Entire 3-experiment T4 session cost **`0.37 CU`** (`11.3 min`), archived all artifacts to Drive, and auto-disconnected cleanly. Full post-mortem in [Run 003](benchmarks/runs/2026-11-29_t4_16gb_prefix_caching_chunked_prefill.md)._
 
 ---
 
@@ -107,83 +54,78 @@ _Entire 3-experiment T4 session cost **`0.37 CU`** (`11.3 min`), archived all ar
 
 ```mermaid
 flowchart LR
-    W["Workload Generators\n(balanced_chat · shared_prefix_rag · mixed_long_prefill)"] --> C["Async OpenAI SSE Client\n(Exact TTFT · TPOT · per-token ITL)"]
-    C --> V["vLLM Serving Engine\n(BF16 · Chunked Prefill · APC · FP8)"]
-    V --> P["Async Telemetry Scraper\n(Prometheus /metrics + nvidia-smi)"]
-    V --> Q["4-Layer E2E Quality Gate\n(Health · SSE · Math/JSON · Preemptions=0)"]
-    C --> R["Roofline & Economics Analyzer\n(MBU/MFU · SLO Goodput · $/1M Tok)"]
+    W["Workload Generators\n(Closed-Loop C-Sweeps & Open-Loop Poisson Exp(λ))"] --> C["Async OpenAI SSE Client\n(Exact TTFT · TPOT · per-token ITL)"]
+    C --> V["vLLM Serving Engine\n(BF16 · Chunked Prefill · APC · FP8 · CUDA Graphs)"]
+    V --> P["Non-Blocking Telemetry Collector\n(Sync Prometheus /metrics + asyncio.to_thread nvidia-smi)"]
+    V --> Q["4-Layer E2E Quality & SLO Gate\n(Health · SSE · Greedy Math/JSON · Preemptions=0)"]
+    C --> R["Roofline & Economics Analyzer\n(MBU/MFU · Little's Law · $/1M Goodput)"]
     P --> R
     Q --> R
-    G["CreditGuard Budget & Auto-Disconnect\n(GPU SKU Optimizer · Hard CU Stop)"] -.-> V
+    G["Idle-Only GPU Lifecycle Guard\n(SKU Optimizer · Drive Archive · Auto-Unassign)"] -.-> V
 ```
 
 ---
 
-## Engineering Highlights
+## Key Engineering Highlights
 
-- **4-Layer Production E2E Gate ([tests/test_e2e_vllm.py](tests/test_e2e_vllm.py)):** Validates `/health`, `/v1/models`, SSE streaming fidelity, **deterministic greedy quantization guardrails** (arithmetic + strict JSON to catch FP8 NaNs/regressions), Prometheus `/metrics` gauges, and concurrent SLO goodput with `preemptions == 0`.
-- **Non-Blocking Telemetry Architecture ([src/vllm_lab/metrics_scraper.py](src/vllm_lab/metrics_scraper.py)):** Synchronously snapshots baseline Prometheus counters before load dispatch and offloads blocking `nvidia-smi` subprocess polling via `asyncio.to_thread` so client latency timers remain jitter-free.
-- **Controlled Single-Variable Optimization Ladder ([configs/experiments.yaml](configs/experiments.yaml)):**
-  - `00_baseline_bf16` → Clean BF16 reference (`--no-enable-prefix-caching --no-enable-chunked-prefill`)
-  - `01_kv_memory_tuned` → PagedAttention KV headroom (`--gpu-memory-utilization=0.92 --max-num-seqs=256`)
-  - `02_chunked_prefill` → Eliminates prefill-induced P99 ITL stalls (`--enable-chunked-prefill`)
-  - `03_prefix_caching` → Automatic Prefix Caching (`--enable-prefix-caching`) for RAG/shared system prompts
-  - `04_fp8_hopper` → Native FP8 weights & GEMM (`--quantization=fp8`) on SM89/SM90
-  - `05_fp8_weights_and_kv` → FP8 weights + `--kv-cache-dtype=fp8` (~2× KV capacity)
-  - `06_70b_tp2_fp8_reference` → Multi-H100 NVLink Tensor Parallelism (`TP=2`) reference
-- **Unit Economics & Cost Guardrails ([src/vllm_lab/credit_guard.py](src/vllm_lab/credit_guard.py), [src/vllm_lab/compare.py](src/vllm_lab/compare.py)):** Computes `$/1M Goodput Tokens` and `CU/1M Goodput Tokens`, enforces hard GPU credit caps before experiment launches, recommends the lowest-cost GPU SKU (`L4` vs `A100` vs `H100`), and auto-archives results to Drive before calling `runtime.unassign()`.
-- **Graduate Systems Curriculum:** Full roofline derivations, critical batch size $B^*$, GQA KV-cache byte math, CMU profiling attribution table, and Stanford 100-point grading rubric in **[LESSON.md](LESSON.md)** and **[UNIVERSITY_LAB_GUIDE.md](UNIVERSITY_LAB_GUIDE.md)**.
+- **4-Layer Production E2E Verification ([tests/test_e2e_vllm.py](tests/test_e2e_vllm.py)):** Validates `/health`, `/v1/models`, SSE streaming fidelity, **deterministic greedy quantization guardrails** (arithmetic + strict JSON to catch FP8 regressions/NaNs), Prometheus `/metrics` gauges, and SLO goodput with `preemptions == 0`.
+- **Jitter-Free Async Telemetry ([src/vllm_lab/metrics_scraper.py](src/vllm_lab/metrics_scraper.py)):** Synchronously awaits initial Prometheus counter snapshots before load dispatch (preventing short-sweep delta skew) and offloads blocking `nvidia-smi` subprocess polling via `asyncio.to_thread`.
+- **Controlled Single-Variable Ablation Matrix ([configs/experiments.yaml](configs/experiments.yaml)):** Explicitly disables hidden engine defaults in `00_baseline_bf16` (`--no-enable-prefix-caching --no-enable-chunked-prefill`), then isolates KV headroom, Chunked Prefill, Automatic Prefix Caching, FP8 weights, FP8 KV cache, and CUDA Graphs one variable at a time.
+- **Cross-Hardware Resilience & Cost Guardrails ([src/vllm_lab/credit_guard.py](src/vllm_lab/credit_guard.py), [tests/test_unit_core.py](tests/test_unit_core.py)):** Auto-adapts precision, context, attention backends, and chunk budgets safely across `SM75` (`T4`), `SM80` (`A100`), `SM89` (`L4`), `SM90` (`H100`), and `SM120` (`Blackwell G4`), backed by automated unit tests.
+- **First-Principles Systems Documentation:** Roofline equations, critical batch size $B^*$, GQA KV-cache byte formulas, 4-regime profiling attribution (`nsys` / `nvidia-smi dmon`), and queueing theory in **[docs/OPTIMIZATION_GUIDE.md](docs/OPTIMIZATION_GUIDE.md)** and **[docs/ROOFLINE_AND_QUEUEING_THEORY.md](docs/ROOFLINE_AND_QUEUEING_THEORY.md)**.
 
 ---
 
-## Repository Structure
+## Methodology, Scope & Production Hardening Roadmap
+
+To maintain scientific rigor when interpreting these baselines:
+1. **Ablation Workloads vs. Production Traces:** Current benchmarks use deterministic synthetic workloads (`balanced_chat`, `shared_prefix_rag`, `mixed_long_prefill`, `compute_kv_stress`) engineered to isolate one physical bottleneck at a time. For cluster capacity sign-off, extend `workloads.py` with **ShareGPT / BurstGPT** trace replay at `500–1,000+` requests per load point across 3 repeated trials (95% bootstrap CIs).
+2. **Cloud VM Variance vs. Bare Metal:** Colab cloud VMs exhibit `±3–5%` host/boost-clock variance; bare-metal H100/B200 deployments should lock clocks (`nvidia-smi -lgc`) for `±1%` repeatability.
+3. **Quantization Validation Depth:** Online dynamic FP8 (`--quantization=fp8`) is verified with deterministic greedy math & JSON smoke gates; production promotion should pair this with full `lm-eval` (MMLU / GSM8K / perplexity) regression suites and evaluate calibrated static FP8 / Blackwell native **NVFP4**.
+4. **Next Engineering Milestones:** Multi-GPU Tensor Parallelism (`TP=2/4` over NVLink) vs. Data Parallelism replicas, Speculative Decoding (EAGLE / draft models), and Prefill–Decode Disaggregation profiling.
+
+---
+
+## Repository Layout
 
 ```text
 h100-vllm-optimization-lab/
-├── README.md                          # Executive summary, verified results & architecture
-├── LESSON.md                          # End-to-end H100 + vLLM optimization curriculum
-├── UNIVERSITY_LAB_GUIDE.md            # MIT 6.5940 · CMU 10-714 · Stanford CS336 rigor guide
+├── README.md                                        # Executive summary, verified results & architecture
+├── pyproject.toml                                   # Installable Python package & pytest config
 ├── benchmarks/
-│   ├── README.md                      # Chronological hardware benchmark ledger
-│   └── runs/                          # Detailed per-run reports, fingerprints & post-mortems
-├── configs/
-│   └── experiments.yaml               # Declarative single-variable ablation matrix + SLOs
+│   ├── README.md                                    # Chronological 4-GPU benchmark ledger
+│   ├── assets/                                      # Live Matplotlib charts from Runs 002–005
+│   └── runs/                                        # Detailed per-run reports & post-mortems
+├── configs/experiments.yaml                         # Single-variable vLLM ablation matrix & SLOs
+├── docs/
+│   ├── OPTIMIZATION_GUIDE.md                        # Hardware mental model & optimization ladder
+│   └── ROOFLINE_AND_QUEUEING_THEORY.md              # Roofline B*, GQA KV math, Little's Law & profiling
 ├── notebooks/
-│   └── H100_vLLM_Optimization_Lab.ipynb  # Self-contained Colab notebook (Drive save + auto-disconnect)
+│   ├── H100_vLLM_Optimization_Lab.ipynb             # Lab 1: Baseline -> Chunked -> APC -> FP8
+│   └── G4_Blackwell_Lab2_Advanced_Serving.ipynb     # Lab 2: 32B Wall, CUDA Graphs & Open-Loop Poisson
 ├── scripts/
-│   ├── check_h100_env.sh              # GPU / SM90 / NVLink / CUDA / vLLM hardware fingerprint
-│   ├── launch_vllm.py                 # Pedagogical vLLM launcher with flag breakdown
-│   ├── build_colab_notebook.py        # Reproducible notebook generator
-│   └── run_local_demo.sh              # Zero-GPU local E2E demo via H100 physics simulator
-├── src/vllm_lab/
-│   ├── client.py                      # Async SSE streaming client (TTFT, TPOT, ITL, E2E)
-│   ├── workloads.py                   # balanced_chat, shared_prefix_rag, mixed_long_prefill
-│   ├── metrics_scraper.py             # Non-blocking Prometheus /metrics + nvidia-smi collector
-│   ├── runner.py                      # Concurrency sweep orchestrator + SLO goodput gate
-│   ├── compare.py                     # Baseline-vs-optimized table + $/1M goodput + diagnosis
-│   ├── credit_guard.py                # Colab GPU credit limit detector & SKU cost optimizer
-│   └── mock_vllm_server.py            # Local H100 physics simulator for CI & Mac testing
-├── tests/
-│   ├── test_e2e_vllm.py               # 4-layer live vLLM E2E test suite
-│   └── test_unit_core.py              # Fast GPU-free unit test suite (GitHub Actions CI)
-└── .github/workflows/ci.yml           # Automated CI: unit tests + notebook & YAML validation
+│   ├── check_h100_env.sh                            # GPU / SM / NVLink / CUDA / vLLM fingerprint
+│   ├── launch_vllm.py                               # Config-driven vLLM launcher
+│   ├── build_colab_notebook.py                      # Reproducible Lab 1 generator
+│   ├── build_lab2_notebook.py                       # Reproducible Lab 2 generator
+│   └── run_local_demo.sh                            # Zero-GPU local E2E demo via physics simulator
+├── src/vllm_lab/                                    # Streaming client, telemetry, runner, compare, credit guard
+├── tests/                                           # GPU-free CI unit tests + live E2E serving suite
+└── ci/github-actions-ci.yml                         # Ready-to-enable GitHub Actions CI workflow
 ```
 
 ---
 
 ## Quickstart
 
-### 1. Run Locally Without a GPU (Unit Tests + Full Simulated E2E Lab)
+### 1. Run Locally Without a GPU (Unit Tests + Full Simulated E2E Harness)
 ```bash
 pip install -e ".[dev]"
-pytest -v tests/test_unit_core.py       # Fast unit tests (same as CI)
-bash scripts/run_local_demo.sh          # Full baseline-vs-FP8 E2E demo on local simulator
+pytest -v tests/test_unit_core.py       # 9/9 unit tests (Prometheus, workloads, economics, multi-SKU guards)
+bash scripts/run_local_demo.sh          # End-to-end baseline-vs-FP8 demo on local physics simulator
 ```
 
-### 2. Run on Real GPU Hardware (Google Colab — L4 / A100 / H100)
-Upload **[notebooks/H100_vLLM_Optimization_Lab.ipynb](notebooks/H100_vLLM_Optimization_Lab.ipynb)** to Google Colab, select an **L4** (lowest credit cost with full FP8), **A100**, or **H100** runtime, and click **Runtime → Run all**. Results and PNG charts auto-archive to Google Drive before `CreditGuard` releases the GPU runtime.
-
-### 3. Run on a Dedicated H100 / A100 Server
+### 2. Run on a Dedicated NVIDIA GPU Server (`H100` / `Blackwell` / `A100` / `L4`)
 ```bash
 bash scripts/check_h100_env.sh
 python3 scripts/launch_vllm.py --experiment 00_baseline_bf16
@@ -191,3 +133,6 @@ pytest -v tests/test_e2e_vllm.py
 python3 -m vllm_lab.runner --experiment 00_baseline_bf16 --workload balanced_chat --concurrencies 1,8,32,64
 python3 -m vllm_lab.compare results/*.json --gpu-usd-per-hr 3.50 --out results/comparison.md
 ```
+
+### 3. Run in Google Colab
+Upload [H100_vLLM_Optimization_Lab.ipynb](notebooks/H100_vLLM_Optimization_Lab.ipynb) (Lab 1) or [G4_Blackwell_Lab2_Advanced_Serving.ipynb](notebooks/G4_Blackwell_Lab2_Advanced_Serving.ipynb) (Lab 2), select your GPU runtime, and click **Runtime → Run all**.

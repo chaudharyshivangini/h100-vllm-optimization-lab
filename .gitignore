@@ -10,8 +10,9 @@ results/
 results_demo/
 *.log
 
-# Local personal Google Drive sync metadata (keep File IDs / email local)
+# Local personal Google Drive sync metadata & local agent rules (keep local-only)
 .gdrive_sync.json
+.agents/
 
 # OS
 .DS_Store
