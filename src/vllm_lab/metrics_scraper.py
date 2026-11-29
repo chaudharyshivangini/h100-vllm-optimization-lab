@@ -158,6 +158,17 @@ class TelemetryCollector:
         prefix_queries = _delta("vllm:prefix_cache_queries_total", "vllm:gpu_prefix_cache_queries_total")
         prefix_hit_rate_pct = (prefix_hits / prefix_queries * 100.0) if prefix_queries > 0 else 0.0
 
+        running_avg = (
+            sum(self.running_samples) / len(self.running_samples)
+            if self.running_samples
+            else 0.0
+        )
+        waiting_avg = (
+            sum(self.waiting_samples) / len(self.waiting_samples)
+            if self.waiting_samples
+            else 0.0
+        )
+
         summary: dict[str, Any] = {
             "kv_cache_peak_pct": round(max(self.kv_cache_samples, default=0.0), 2),
             "kv_cache_avg_pct": round(
@@ -166,7 +177,10 @@ class TelemetryCollector:
             if self.kv_cache_samples
             else 0.0,
             "running_peak": round(max(self.running_samples, default=0.0), 1),
+            "running_avg": round(running_avg, 2),
             "waiting_peak": round(max(self.waiting_samples, default=0.0), 1),
+            "waiting_avg": round(waiting_avg, 2),
+            "in_system_avg": round(running_avg + waiting_avg, 2),
             "preemptions_delta": int(round(preemptions)),
             "prefix_cache_hit_rate_pct": round(prefix_hit_rate_pct, 2),
         }

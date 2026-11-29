@@ -10,6 +10,7 @@ Covers:
 
 from __future__ import annotations
 
+import ast
 import json
 from pathlib import Path
 
@@ -18,7 +19,7 @@ import pytest
 from vllm_lab.compare import compare_reports, diagnose_level
 from vllm_lab.credit_guard import CreditBudgetExceeded, CreditGuard
 from vllm_lab.metrics_scraper import parse_prometheus_text
-from vllm_lab.runner import percentile
+from vllm_lab.runner import bootstrap_ci95, percentile
 from vllm_lab.workloads import build_workload
 
 
@@ -37,7 +38,10 @@ def test_prometheus_parser_handles_vllm_gauges_and_labels() -> None:
     assert parsed["vllm:prefix_cache_hits_total"] == 120.0
 
 
-@pytest.mark.parametrize("workload", ["balanced_chat", "shared_prefix_rag", "mixed_long_prefill", "compute_kv_stress"])
+@pytest.mark.parametrize(
+    "workload",
+    ["balanced_chat", "shared_prefix_rag", "mixed_long_prefill", "compute_kv_stress", "sharegpt_bursty"],
+)
 def test_workloads_generate_expected_shapes(workload: str) -> None:
     samples = build_workload(workload, num_requests=8, max_tokens=64)
     assert len(samples) == 8
@@ -50,6 +54,83 @@ def test_workloads_generate_expected_shapes(workload: str) -> None:
         sys_prompts = {s.messages[0]["content"] for s in samples}
         assert len(sys_prompts) == 1
         assert len(next(iter(sys_prompts)).split()) > 200
+
+
+def test_sharegpt_bursty_bimodal_distribution_and_budget() -> None:
+    """Verify sharegpt_bursty reproduces deterministic bimodal prompt/output bands within safe token budget."""
+    samples_a = build_workload("sharegpt_bursty", num_requests=24)
+    samples_b = build_workload("sharegpt_bursty", num_requests=24)
+    assert samples_a == samples_b
+
+    short_words: list[int] = []
+    med_words: list[int] = []
+    long_words: list[int] = []
+    max_tok_set: set[int] = set()
+
+    for s in samples_a:
+        w = len(" ".join(m["content"] for m in s.messages).split())
+        assert int(w * 1.6) + 96 < 3800, f"Prompt exceeded conservative context bound: {w} words"
+        max_tok_set.add(s.max_tokens)
+        if s.tag == "bursty_short":
+            assert s.max_tokens == 48
+            assert 40 <= w <= 120
+            short_words.append(w)
+        elif s.tag == "bursty_medium":
+            assert s.max_tokens == 128
+            assert 250 <= w <= 600
+            med_words.append(w)
+        elif s.tag == "bursty_long":
+            assert s.max_tokens == 192
+            assert 1100 <= w <= 1800
+            long_words.append(w)
+        else:
+            pytest.fail(f"Unexpected sharegpt_bursty tag: {s.tag}")
+
+    assert short_words and med_words and long_words
+    assert max_tok_set == {48, 128, 192}
+    assert max(long_words) > 10 * min(short_words)
+
+
+def test_bootstrap_ci95_bounds_and_edge_cases() -> None:
+    """Verify bootstrap_ci95 mathematical invariants and single-element / empty edge cases."""
+    empty = bootstrap_ci95([])
+    assert empty == {"mean": 0.0, "ci95_low": 0.0, "ci95_high": 0.0}
+
+    single = bootstrap_ci95([42.5])
+    assert single == {"mean": 42.5, "ci95_low": 42.5, "ci95_high": 42.5}
+
+    vals = [100.0, 102.5, 98.0, 105.0, 101.5]
+    ci_a = bootstrap_ci95(vals, n_resamples=1000, seed=42)
+    ci_b = bootstrap_ci95(vals, n_resamples=1000, seed=42)
+    assert ci_a == ci_b
+    assert ci_a["ci95_low"] <= ci_a["mean"] <= ci_a["ci95_high"]
+    assert ci_a["ci95_low"] >= min(vals)
+    assert ci_a["ci95_high"] <= max(vals)
+    assert ci_a["mean"] == pytest.approx(sum(vals) / len(vals), abs=1e-3)
+
+
+def test_lab3_notebook_schema_ast_and_safety_invariants() -> None:
+    """Verify Lab 3 notebook schema, AST compilation of every code cell, and Blackwell/Colab safety guards."""
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb"
+    assert nb_path.exists(), f"Missing Lab 3 notebook at {nb_path}"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    code_cells = [c for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) >= 7
+
+    for idx, cell in enumerate(code_cells, start=1):
+        src = "".join(cell["source"])
+        if not src.lstrip().startswith("%%bash"):
+            compile(src, f"<lab3:cell-{idx}>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+    all_code = "\n".join("".join(c["source"]) for c in code_cells)
+    assert "HARD_BLOCK_EXPERIMENTS = False" in all_code
+    assert 'os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")' in all_code
+    assert 'os.environ.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")' not in all_code
+    assert "runtime.unassign()" in all_code
+    assert "bootstrap_ci95" in all_code
+    assert "torch.profiler" in all_code
+    assert "lm_eval" in all_code
 
 
 def test_colab_notebook_multi_sku_invariants() -> None:

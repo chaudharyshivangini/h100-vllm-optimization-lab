@@ -3,7 +3,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Serving Engine: vLLM](https://img.shields.io/badge/serving-vLLM%200.34-orange.svg)](https://docs.vllm.ai/)
 [![PyTorch & CUDA 13](https://img.shields.io/badge/CUDA-13.0%20%7C%20Blackwell%20SM120-76B900.svg)](https://developer.nvidia.com/)
-[![Unit Tests](https://img.shields.io/badge/tests-9%2F9%20passing-brightgreen.svg)](tests/test_unit_core.py)
+[![Unit Tests](https://img.shields.io/badge/tests-13%2F13%20passing-brightgreen.svg)](tests/test_unit_core.py)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 A **production-oriented end-to-end LLM inference benchmarking, roofline profiling, and controlled optimization suite** for **vLLM**, empirically validated across **4 NVIDIA GPU architectures** — **Blackwell (`SM120`)**, **Ada (`SM89`)**, **Ampere (`SM80`)**, and **Turing (`SM75`)** — covering models from **3B to 32B parameters**.
@@ -81,9 +81,9 @@ flowchart LR
 ## Methodology, Scope & Production Hardening Roadmap
 
 To maintain scientific rigor when interpreting these baselines:
-1. **Ablation Workloads vs. Production Traces:** Current benchmarks use deterministic synthetic workloads (`balanced_chat`, `shared_prefix_rag`, `mixed_long_prefill`, `compute_kv_stress`) engineered to isolate one physical bottleneck at a time. For cluster capacity sign-off, extend `workloads.py` with **ShareGPT / BurstGPT** trace replay at `500–1,000+` requests per load point across 3 repeated trials (95% bootstrap CIs).
+1. **Ablation Workloads vs. Bursty Production Traces:** Runs 001–005 use deterministic synthetic workloads (`balanced_chat`, `shared_prefix_rag`, `mixed_long_prefill`, `compute_kv_stress`) engineered to isolate one physical bottleneck at a time. `src/vllm_lab/workloads.py` and `src/vllm_lab/runner.py` now also support bimodal **`sharegpt_bursty`** traffic, **`--trials N`** multi-trial **95% bootstrap confidence intervals**, and **`--arrival-rate`** open-loop Poisson Little's Law sweeps (paired with **Lab 3**, ready to run on Blackwell G4).
 2. **Cloud VM Variance vs. Bare Metal:** Colab cloud VMs exhibit `±3–5%` host/boost-clock variance; bare-metal H100/B200 deployments should lock clocks (`nvidia-smi -lgc`) for `±1%` repeatability.
-3. **Quantization Validation Depth:** Online dynamic FP8 (`--quantization=fp8`) is verified with deterministic greedy math & JSON smoke gates; production promotion should pair this with full `lm-eval` (MMLU / GSM8K / perplexity) regression suites and evaluate calibrated static FP8 / Blackwell native **NVFP4**.
+3. **Quantization Validation Depth:** Runs 002, 004, and 005 verify online dynamic FP8 (`--quantization=fp8`) with deterministic greedy math & JSON smoke gates; **Lab 3** ([G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb](notebooks/G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb), *ready to run on Blackwell G4*) adds **`lm-eval` (`gsm8k` + `mmlu`)** quality-vs-goodput Pareto benchmarking across `BF16`, `FP8`, and Blackwell native **`NVFP4`**, plus `torch.profiler` / `nsys` kernel breakdowns.
 4. **Next Engineering Milestones:** Multi-GPU Tensor Parallelism (`TP=2/4` over NVLink) vs. Data Parallelism replicas, Speculative Decoding (EAGLE / draft models), and Prefill–Decode Disaggregation profiling.
 
 ---
@@ -101,18 +101,21 @@ vllm-blackwell-inference-bench/
 ├── configs/experiments.yaml                         # Single-variable vLLM ablation matrix & SLOs
 ├── docs/
 │   ├── TECHNICAL_REPORT_4_GPU_GENERATIONS.md        # Publishable 4-generation empirical roofline & serving report
+│   ├── LAUNCH_POST_BLACKWELL_4GEN.md                # Publish-ready LinkedIn, Substack/Medium & HN/Reddit launch kit
 │   ├── OPTIMIZATION_GUIDE.md                        # Hardware mental model & optimization ladder
 │   └── ROOFLINE_AND_QUEUEING_THEORY.md              # Roofline B*, GQA KV math, Little's Law & profiling
 ├── notebooks/
-│   ├── vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb # Lab 1: Baseline -> Chunked -> APC -> FP8
-│   └── G4_Blackwell_Lab2_Advanced_Serving.ipynb     # Lab 2: 32B Wall, CUDA Graphs & Open-Loop Poisson
+│   ├── vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb # Lab 1: Baseline -> Chunked -> APC -> FP8 (Runs 001–004)
+│   ├── G4_Blackwell_Lab2_Advanced_Serving.ipynb     # Lab 2: 32B Wall, CUDA Graphs & Open-Loop Poisson (Run 005)
+│   └── G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb  # Lab 3 (Ready to Run): NVFP4 Pareto, lm-eval, torch.profiler & Bursty CI
 ├── scripts/
 │   ├── check_gpu_env.sh                             # GPU / SM / NVLink / CUDA / vLLM fingerprint
 │   ├── launch_vllm.py                               # Config-driven vLLM launcher
 │   ├── build_colab_notebook.py                      # Reproducible Lab 1 generator
 │   ├── build_lab2_notebook.py                       # Reproducible Lab 2 generator
+│   ├── build_lab3_notebook.py                       # Reproducible Lab 3 generator
 │   └── run_local_demo.sh                            # Zero-GPU local E2E demo via physics simulator
-├── src/vllm_lab/                                    # Streaming client, telemetry, runner, compare, credit guard
+├── src/vllm_lab/                                    # Streaming client, telemetry, runner (trials CI + Poisson), compare, credit guard
 ├── tests/                                           # GPU-free CI unit tests + live E2E serving suite
 └── ci/github-actions-ci.yml                         # Ready-to-enable GitHub Actions CI workflow
 ```
@@ -124,7 +127,7 @@ vllm-blackwell-inference-bench/
 ### 1. Run Locally Without a GPU (Unit Tests + Full Simulated E2E Harness)
 ```bash
 pip install -e ".[dev]"
-pytest -v tests/test_unit_core.py       # 9/9 unit tests (Prometheus, workloads, economics, multi-SKU guards)
+pytest -v tests/test_unit_core.py       # 13/13 unit tests (Prometheus, workloads, bootstrap CI, economics, Labs 1 & 3 guards)
 bash scripts/run_local_demo.sh          # End-to-end baseline-vs-FP8 demo on local physics simulator
 ```
 
@@ -133,9 +136,16 @@ bash scripts/run_local_demo.sh          # End-to-end baseline-vs-FP8 demo on loc
 bash scripts/check_gpu_env.sh
 python3 scripts/launch_vllm.py --experiment 00_baseline_bf16
 pytest -v tests/test_e2e_vllm.py
-python3 -m vllm_lab.runner --experiment 00_baseline_bf16 --workload balanced_chat --concurrencies 1,8,32,64
+python3 -m vllm_lab.runner --experiment 00_baseline_bf16 --workload sharegpt_bursty --concurrencies 1,8,32 --trials 3
+python3 -m vllm_lab.runner --experiment 05_fp8_weights_and_kv --workload balanced_chat --concurrencies "" --arrival-rate 1,2,4
 python3 -m vllm_lab.compare results/*.json --gpu-usd-per-hr 3.50 --out results/comparison.md
 ```
 
 ### 3. Run in Google Colab
-Upload [vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb](notebooks/vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb) (Lab 1) or [G4_Blackwell_Lab2_Advanced_Serving.ipynb](notebooks/G4_Blackwell_Lab2_Advanced_Serving.ipynb) (Lab 2), select your GPU runtime, and click **Runtime → Run all**.
+Upload one of the standalone notebooks, select your GPU runtime, and click **Runtime → Run all**:
+- **Lab 1:** [vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb](notebooks/vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb) — Baseline → Chunked Prefill → APC → FP8
+- **Lab 2:** [G4_Blackwell_Lab2_Advanced_Serving.ipynb](notebooks/G4_Blackwell_Lab2_Advanced_Serving.ipynb) — 32B Wall, CUDA Graphs & Open-Loop Poisson
+- **Lab 3 (*Ready to Run — NVFP4 Pareto, `lm-eval`, `torch.profiler` & Bursty Trace CI*):** [G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb](notebooks/G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb)
+
+### 4. Publish & Share
+See the publish-ready LinkedIn, Substack/Medium, and HN/`r/LocalLLaMA` launch kit in **[docs/LAUNCH_POST_BLACKWELL_4GEN.md](docs/LAUNCH_POST_BLACKWELL_4GEN.md)** (strictly sourced from verified Runs 001–005).
