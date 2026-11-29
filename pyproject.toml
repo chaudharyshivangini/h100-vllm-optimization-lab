@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vllm-blackwell-inference-bench"
 version = "0.2.0"
-description = "Production-grade end-to-end LLM serving benchmark, roofline profiler, and optimization harness for vLLM across NVIDIA Blackwell, Hopper, Ampere, Ada, and Turing GPUs."
+description = "End-to-end vLLM inference optimization, roofline profiling (MBU/MFU), Little's Law queueing & SLO goodput unit economics empirically validated across NVIDIA Blackwell SM120, Ampere A100 SM80, Ada L4 SM89, and Turing T4 SM75 GPUs."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

@@ -21,10 +21,10 @@ jobs:
       - name: Install package and test dependencies
         run: pip install -e ".[dev]"
 
-      - name: Run unit tests (Prometheus parser, CreditGuard, workloads, economics)
+      - name: Run unit tests
         run: pytest -v tests/test_unit_core.py
 
-      - name: Validate Colab notebook syntax and schema
+      - name: Validate notebooks & configs
         run: |
           python3 - <<'PY'
           import ast, json
@@ -42,6 +42,4 @@ jobs:
                       compile(src, f"<{nb_name}:cell-{i}>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
               print(f"Verified {len(nb['cells'])} cells in {nb_name} cleanly.")
           PY
-
-      - name: Validate experiment YAML schema
-        run: python3 scripts/launch_vllm.py --experiment 00_baseline_bf16 --dry-run
+          python3 scripts/launch_vllm.py --experiment 00_baseline_bf16 --dry-run

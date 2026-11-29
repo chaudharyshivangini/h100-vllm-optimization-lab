@@ -72,8 +72,8 @@ PROFILES: dict[str, SimProfile] = {
         fp8_kv=False,
         gpu_mem_util=0.92,
     ),
-    "04_fp8_hopper": SimProfile(
-        name="04_fp8_hopper",
+    "04_fp8_weights": SimProfile(
+        name="04_fp8_weights",
         chunked_prefill=True,
         prefix_caching=True,
         fp8_weights=True,

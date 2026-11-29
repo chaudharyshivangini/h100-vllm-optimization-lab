@@ -1,6 +1,6 @@
-# vLLM GPU Inference Optimization Guide (Blackwell · Hopper · Ampere · Ada)
+# vLLM GPU Inference Optimization Guide (Blackwell SM120 · Ampere A100 · Ada L4 · Turing T4)
 
-A production reference guide for **LLM inference benchmarking and optimization with vLLM** across NVIDIA GPU architectures — grounding every serving flag in physical hardware limits (HBM/GDDR bandwidth, Tensor Core compute, PagedAttention KV-cache geometry, and continuous batching).
+A production reference guide for **LLM inference benchmarking and optimization with vLLM** across the **4 measured NVIDIA GPU architectures** in this repository — grounding every serving flag in physical hardware limits (HBM/GDDR bandwidth, Tensor Core compute, PagedAttention KV-cache geometry, CUDA Graphs, and continuous batching).
 
 ---
 
@@ -40,16 +40,18 @@ Here is what every single piece means in plain English:
 
 ## Section 1: Hardware & LLM Serving Mental Model
 
-Before tuning a single flag, internalize **two facts** about LLM inference on an NVIDIA H100.
+Before tuning a single flag, internalize **two facts** about LLM inference on NVIDIA GPUs.
 
-### Fact 1: Know Your Silicon (H100 SXM5 80GB)
-- **HBM3 Capacity**: `80 GB` (holds model weights + KV cache + CUDA activations/graphs)
-- **HBM3 Memory Bandwidth**: `~3.35 TB/s` (how fast bytes move from GPU memory to compute cores)
-- **BF16 / FP16 Tensor Core Compute**: `~989 TFLOPS` (dense)
-- **FP8 Tensor Core Compute (Hopper Transformer Engine)**: `~1,979 TFLOPS` (dense — **2x BF16!**)
-- **NVLink 4.0 (multi-GPU SXM)**: `900 GB/s` bidirectional per GPU (critical for Tensor Parallelism)
+### Fact 1: Know Your Measured Silicon (4 Benchmarked Architectures)
 
-*(Note: H100 PCIe has ~2.0 TB/s HBM2e bandwidth and ~756 TFLOPS BF16 / ~1,513 TFLOPS FP8, so memory-bound decoding is ~40% slower than SXM5.)*
+| Measured GPU Architecture | Compute Cap. | Memory Capacity & Bandwidth | Native FP8 Support | Measured C=1 MBU in This Suite |
+| --- | :---: | --- | :---: | :---: |
+| **RTX PRO 6000 Blackwell 96 GB** | `SM120` | `96 GB` GDDR7 · `~1.60 TB/s` | Yes (`E4M3` weights & KV) | **85.6% – 86.5% MBU** (`14B` / `32B`) |
+| **NVIDIA A100-SXM4-80GB** | `SM80` | `80 GB` HBM2e · `2.04 TB/s` | No (BF16 Tensor Cores) | **73.2% MBU** (`7B`) |
+| **NVIDIA L4 24 GB** | `SM89` | `24 GB` GDDR6 · `0.30 TB/s` | Yes (`E4M3` weights & KV) | **80.0% MBU** (`3B`) |
+| **Tesla T4 16 GB** | `SM75` | `16 GB` GDDR6 · `0.32 TB/s` | No (FP16 Tensor Cores) | Validated APC & Chunked Prefill (`3B`) |
+
+*(Analytical reference: data-center `H100 SXM5` provides `80 GB` HBM3 at `~3.35 TB/s` and `~989 / 1,979 TFLOPS` BF16/FP8 — not empirically measured in this suite, included only for roofline comparison.)*
 
 ### Fact 2: LLM Inference Has Two Opposite Bottlenecks
 
@@ -69,19 +71,20 @@ User Prompt (N tokens)
 │ PHASE 2: DECODE (Generate 1 token at a time, M steps)    │
 │ • At batch=1: Matrix × Vector (GEMV)                     │
 │ • Every token must read ALL model weights + KV Cache     │
-│   from HBM3!                                             │
+│   from GPU memory (HBM / GDDR)!                          │
 │ • Bottleneck: MEMORY-BANDWIDTH-BOUND (TB/s)              │
 │ • Metric it controls: TPOT / ITL (Time Per Output Token) │
 └──────────────────────────────────────────────────────────┘
 ```
 
-### The Back-of-the-Envelope Roofline Calculation (Try This!)
-Suppose we serve **Qwen2.5-7B** or **Llama-3.1-8B** in **BF16** (~16 GB of weights) on an H100 SXM5 (3.35 TB/s):
-- To generate **1 token at concurrency = 1**, the GPU must read ~16 GB of weights from HBM3.
-- Theoretical minimum time per token:
-  `16 GB / 3,350 GB/s ≈ 4.8 ms/token` (~208 tokens/sec max at batch 1).
-- Notice the GPU's 989 TFLOPS Tensor Cores are **mostly idle** waiting for weights to arrive from HBM3!
-- **Why batching is magic**: If we batch 32 requests together in decode, we read those 16 GB of weights **once** and multiply them by 32 token vectors at once. Throughput jumps nearly 20–30x while per-user latency barely moves—**until** you either run out of KV cache memory or cross the roofline ridge point (~295 FLOPs/byte in BF16 on H100) and become compute-bound!
+### The Back-of-the-Envelope Roofline Calculation (Verified on Live Silicon)
+1. **A100-SXM4-80GB (`Qwen2.5-7B`, BF16 ≈ `15.2 GB` weights, `2.04 TB/s` HBM2e):**
+   - Theoretical minimum `C = 1` decode time: `15.2 GB / 2,040 GB/s ≈ 7.5 ms/token`.
+   - Measured in **Run 001**: `10.2 ms/token` → **`1.49 TB/s` effective bandwidth (`73.2% MBU`)**.
+   - Scaling to `C = 32` reads those `15.2 GB` of weights **once** per step for 32 requests → throughput jumped **`25.4×`** (`96.9 → 2,458.4 tok/s`) while TPOT barely moved (`10.2 → 11.4 ms`), cutting cost/1M goodput tokens `25.4×` (`$6.31 → $0.25`).
+2. **RTX PRO 6000 Blackwell 96 GB (`Qwen2.5-14B`, BF16 ≈ `29.5 GB` weights, `1.60 TB/s` GDDR7):**
+   - Theoretical minimum `C = 1` decode time: `29.5 GB / 1,600 GB/s ≈ 18.5 ms/token`.
+   - Measured in **Run 004**: `21.6 ms/token` → **`1.37 TB/s` effective bandwidth (`85.6% MBU`)**, dropping to **`12.4 ms/token`** under native FP8 weights (`1.74×` faster).
 
 ---
 
@@ -94,7 +97,7 @@ Never judge a serving stack by a single number like "average tokens/sec." Always
 | **TTFT** (Time To First Token, ms) | Request sent → first streamed token received | Perceived responsiveness. Driven by **queue wait + prefill compute**. |
 | **TPOT / ITL** (Time Per Output Token / Inter-Token Latency, ms) | Time between consecutive streamed tokens | Streaming smoothness (~30–50ms = comfortable human reading speed). Driven by **decode memory bandwidth + batch size**. |
 | **System Output Throughput** (tok/s) | Total output tokens generated per second across all concurrent users | Cost efficiency ($ per million tokens). |
-| **Goodput (SLO Compliance %)** | % of requests meeting **all** latency SLOs (e.g., TTFT P95 < 500ms AND TPOT P95 < 40ms AND 0% errors) | **The true production metric.** High throughput that violates user latency SLOs is useless! |
+| **Goodput (SLO Compliance %)** | % of requests meeting **all** latency SLOs (e.g., TTFT P95 < 500ms AND TPOT P95 < 35ms AND 0% errors) | **The true production metric.** High throughput that violates user latency SLOs is useless! |
 
 And always capture **server-side telemetry** alongside client metrics:
 - **KV Cache Usage %** (`vllm:kv_cache_usage_perc` or `vllm:gpu_cache_usage_perc`)
@@ -110,17 +113,15 @@ And always capture **server-side telemetry** alongside client metrics:
 
 ### Checklist for a Scientific Baseline
 1. **Fingerprint the Environment** (`scripts/check_gpu_env.sh`):
-   - Record exact GPU SKU (SXM5 vs PCIe), driver, CUDA, PyTorch, vLLM version, and model revision.
+   - Record exact GPU SKU, compute capability (`SM75`–`SM120`), driver, CUDA, PyTorch, vLLM version, and model revision.
    - Check GPU clocks & power limit (`nvidia-smi -q -d POWER,CLOCK`).
 2. **Keep Baseline Simple & Honest (`00_baseline_bf16`)**:
-   - Use standard `--dtype bfloat16`, single H100 (`--tensor-parallel-size 1`), conservative memory (`--gpu-memory-utilization 0.85`), and **no** FP8 or prefix caching yet.
+   - Use standard `--dtype bfloat16` (or `float16` on Turing `SM75`), single GPU (`--tensor-parallel-size 1`), conservative memory (`--gpu-memory-utilization 0.85`), and **no** FP8 or prefix caching yet.
    - Turn **off** prefix caching & chunked prefill explicitly in the baseline config (`--no-enable-prefix-caching --no-enable-chunked-prefill`) so you can accurately measure the isolated delta when you enable each one! *(Modern vLLM enables some features by default depending on version—explicit flags eliminate ambiguity.)*
 3. **Always Warm Up Before Measuring**:
-   - The first 3–5 requests trigger Triton kernel JIT, CUDA allocator warm-up, and PagedAttention cache initialization. Never include warmup requests in benchmark stats.
-4. **Sweep Concurrency (Don't Test Just One Load Level)**:
-   - Run at `concurrency = [1, 8, 32, 64]`.
-   - `C=1` tells you your **best-case single-user latency** (memory-bandwidth floor).
-   - `C=32 / 64` tells you your **saturation knee** (where throughput flattens and P99 latency shoots up).
+   - The first 3–5 requests trigger kernel JIT, CUDA allocator warm-up, and PagedAttention cache initialization. Never include warmup requests in benchmark stats.
+4. **Sweep Concurrency & Open-Loop Arrivals**:
+   - Run closed-loop sweeps (`C = [1, 8, 32, 64, 128]`) to locate single-user floor (`C=1`) and saturation knee, and run **open-loop Poisson sweeps** (`--arrival-rate`) to eliminate coordinated omission and verify Little's Law (`L = λW`).
 
 ---
 
@@ -148,34 +149,33 @@ In `configs/experiments.yaml`, each experiment changes **one major variable** fr
 
 ### Experiment 1: `01_kv_memory_tuned` (Maximize KV Cache & Batch Headroom)
 - **What changes**: `--gpu-memory-utilization 0.92`, right-sized `--max-model-len 8192`, higher `--max-num-seqs 256`.
-- **Why it works**: vLLM pre-allocates unused VRAM into **PagedAttention KV cache blocks**. Increasing `gpu-memory-utilization` from `0.85` → `0.92` adds ~5.6 GB of KV cache on an 80GB H100—letting more requests stay in flight simultaneously without waiting in queue or suffering preemptions.
-- **Trade-off**: Going too high (`0.98+`) risks CUDA OOM during activation spikes.
+- **Why it works**: vLLM pre-allocates unused VRAM into **PagedAttention KV cache blocks**. Increasing `gpu-memory-utilization` from `0.85` → `0.92` adds ~5.6–6.7 GB of KV cache on 80–96 GB GPUs (A100 / Blackwell)—letting more requests stay in flight simultaneously without queueing or suffering preemptions.
+- **Trade-off**: Going too high (`0.98+`) risks OOM during activation spikes.
 
 ### Experiment 2: `02_chunked_prefill` (Eliminate Decode Stalls)
-- **What changes**: `--enable-chunked-prefill --max-num-batched-tokens 8192`.
-- **Why it works**: Without chunked prefill, a single 6,000-token prompt hogs the GPU for tens/hundreds of milliseconds while all active decode users freeze (causing ugly **P99 ITL spikes**). Chunked prefill slices long prompts into chunks and **piggybacks decode tokens in the same step**—keeping both compute and memory units busy simultaneously!
-- **Best observed on**: `mixed_long_prefill` workload.
+- **What changes**: `--enable-chunked-prefill --max-num-batched-tokens 8192` (or `1024–2048` on smaller VRAM GPUs).
+- **Why it works**: Without chunked prefill, a single long prompt hogs the GPU while all active decode users freeze (causing severe **P99 ITL spikes**). Chunked prefill slices long prompts into chunks and **piggybacks decode tokens in the same step**—cutting mixed-workload ITL p99 by **`-52.3%` on T4** and **`-59.5%` on Blackwell 96 GB**.
 
 ### Experiment 3: `03_prefix_caching` (Zero-Compute Repeated Prefills)
 - **What changes**: `--enable-prefix-caching`.
-- **Why it works**: vLLM hashes KV cache blocks by their token prefix. When multiple requests share a long system prompt, few-shot examples, or RAG document, vLLM reuses the already-computed KV blocks directly from HBM—**skipping prefill compute completely**!
-- **Best observed on**: `shared_prefix_rag` workload (watch TTFT plummet 3x–10x!).
+- **Why it works**: vLLM hashes KV cache blocks by their token prefix and reuses identical KV blocks via Copy-on-Write—**skipping prefill compute completely**!
+- **Measured on `shared_prefix_rag`**: **`23.9×` faster TTFT on T4** (`97.7%` hit rate) and **`25.9×` faster TTFT (`45.6×` combined with FP8) on Blackwell 96 GB** (`97.6%` hit rate).
 
-### Experiment 4: `04_fp8_hopper` (Unlock H100 FP8 Tensor Cores)
-- **What changes**: `--quantization fp8` (or use an official FP8 checkpoint like `Qwen/Qwen2.5-7B-Instruct-FP8` / `neuralmagic/Meta-Llama-3.1-8B-Instruct-FP8`).
+### Experiment 4: `04_fp8_weights` (Unlock Native FP8 Tensor Cores on Ada SM89 / Blackwell SM120)
+- **What changes**: `--quantization fp8` (or a pre-quantized FP8 checkpoint).
 - **Why it works**:
-  1. **Decode win**: Weights shrink from 2 bytes (BF16) → 1 byte (FP8). Halving HBM3 bytes read directly speeds up memory-bandwidth-bound decode!
-  2. **Prefill win**: H100 Hopper Tensor Cores deliver **2x peak TFLOPS** in FP8 vs BF16.
-  3. **Memory win**: Smaller weights free up ~8 GB of extra VRAM for KV cache!
-- **Must do**: Re-run the correctness test in `tests/test_e2e_vllm.py` to confirm quality holds.
+  1. **Decode win**: Weights shrink from 2 bytes (BF16) → 1 byte (FP8), cutting memory-bandwidth reads in half.
+  2. **Prefill win**: SM89/SM120 FP8 Tensor Cores deliver **2×+ peak TFLOPS** vs BF16.
+  3. **Memory win**: Smaller weights free substantial VRAM for extra PagedAttention KV cache blocks.
+- **Must do**: Re-run the correctness gate in `tests/test_e2e_vllm.py` to confirm quality holds.
 
 ### Experiment 5: `05_fp8_weights_and_kv` (Double KV Cache Capacity)
-- **What changes**: Add `--kv-cache-dtype fp8` (using `fp8_e4m3` on Hopper).
-- **Why it works**: At long context lengths or high concurrency, KV cache—not weights—becomes the memory bottleneck. Quantizing the KV cache to FP8 **doubles how many concurrent tokens fit in HBM3** and halves KV-cache bandwidth during attention!
+- **What changes**: Add `--kv-cache-dtype fp8` (`fp8_e4m3` on SM89/SM120).
+- **Why it works**: At long context lengths or high concurrency, KV cache—not weights—becomes the memory bottleneck. Quantizing KV cache to FP8 halves KV memory footprint and attention bandwidth—curing **`99.8% → 52.7%` KV thrashing (`+226.2%` tok/s)** on Blackwell `14B` and lifting **`Qwen2.5-32B` SLO Goodput from `0% → 100%`** (`4.4×` lower KV usage).
 
-### Bonus — Scaling Beyond 1 H100 (70B Models)
-- **Tensor Parallelism (`--tensor-parallel-size 2` or `4`)**: Splits each layer across H100s connected via 900 GB/s NVLink. Cuts single-user latency (more aggregate HBM bandwidth: 2 × 3.35 = 6.7 TB/s!), at the cost of small all-reduce communication overhead.
-- **Data Parallelism (Multiple independent replicas)**: If a model already fits on 1 H100 (like 7B/8B), running **2 independent TP=1 replicas** almost always beats `TP=2` on total throughput because there is zero cross-GPU communication overhead!
+### Optional Reference — Scaling Beyond 1 GPU (`70B+` Models)
+- **Tensor Parallelism (`--tensor-parallel-size 2` or `4`)**: Splits each layer across NVLink-connected GPUs, cutting single-user latency via aggregate memory bandwidth at the cost of all-reduce synchronization overhead.
+- **Data Parallelism (Independent `TP=1` replicas)**: When a model already fits on a single GPU (like 7B–32B on 80–96 GB GPUs), independent `TP=1` replicas paired with KV-aware routing almost always beat `TP=2` on total throughput and cost/1M goodput tokens because cross-GPU all-reduce overhead is zero.
 
 ---
 
@@ -189,8 +189,8 @@ Use this decision table after every benchmark run:
 | `vllm:num_preemptions_total > 0` | **KV cache thrashing** (running requests evicted & recomputed) | Lower `--max-num-seqs` or increase KV cache capacity (`--kv-cache-dtype fp8`) |
 | High **P99 ITL** during long-prompt traffic, normal P50 ITL | **Prefill-decode interference** (long prefills stalling decodes) | `--enable-chunked-prefill` + tune `--max-num-batched-tokens` |
 | High **TTFT**, repeated system prompt / RAG context | **Redundant prefill compute** | `--enable-prefix-caching` (verify hit rate in `/metrics`) |
-| High **TPOT** even at `C=1` | **Weight HBM bandwidth bound** | `--quantization fp8` (Hopper FP8) or speculative decoding |
-| Low GPU util (`< 60%`) AND low waiting queue | **Under-loaded** or **client/CPU bottleneck** | Increase concurrency, ensure CUDA graphs enabled (no `--enforce-eager`), check tokenizer/client CPU |
+| High **TPOT** even at `C=1` | **Weight memory-bandwidth bound** | `--quantization fp8` (SM89/SM120 FP8) or speculative decoding |
+| Low GPU util (`< 60%`) AND low waiting queue | **Under-loaded** or **client/CPU launch bottleneck** | Increase concurrency, ensure CUDA Graphs enabled (no `--enforce-eager`), check tokenizer/client CPU |
 
 ---
 

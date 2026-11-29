@@ -28,6 +28,13 @@ Built around **first-principles GPU systems engineering**: analytical roofline v
 
 _\*Reference cloud rates (`L4 $0.80/hr`, `A100 $2.20/hr`). SLOs: `TTFT p95 <= 500 ms`, `TPOT p95 <= 35 ms`, `0` errors, `0` KV preemptions._
 
+### Production Bottleneck & Unit-Economics Highlights
+
+- **Cross-SKU Unit-Economics Crossover (`-24%` SLO Cost):** Native FP8 weights + KV cache on an **NVIDIA L4 24 GB (`$0.19 / 1M` goodput tok)** outperforms **BF16 A100-SXM4-80GB (`$0.25 / 1M` goodput tok)** by **24%** under identical `TTFT <= 500 ms` and `TPOT <= 35 ms` latency SLOs.
+- **`262.6s` Cold-Start FlashInfer JIT Stall RCA:** Isolated a 4.4-minute vLLM boot stall on A100 caused by first-run `flashinfer.jit` compilation; switching to `VLLM_ATTENTION_BACKEND=FLASH_ATTN` + `VLLM_USE_FLASHINFER_SAMPLER=0` eliminated the cold-start JIT tax cleanly.
+- **KV-Cache Preemption Thrashing Rescue (`99.8% → 52.7%`):** Under 128 concurrent unique long prompts on Blackwell 96 GB (`Qwen2.5-14B`), native FP8 weights + FP8 KV cache eliminated real KV preemptions (**`+226.2%` / `3.26×` throughput**) and drove `balanced_chat` to **`7,221.7 tok/s`** (`+81.9%`, `100%` SLO Goodput, **`4.9×` lower cost/1M goodput**).
+- **Live Little's Law Queueing Validation (`L = λW`):** Open-loop exponential Poisson arrivals on Blackwell `Qwen2.5-32B` matched live Prometheus `running + waiting` depth almost identically — **`15.5` predicted vs. `15.2` observed** across `332` requests at `λ = 10 req/s` (`82 ms` TTFT p99).
+
 ---
 
 ## Visual Highlights (Real Blackwell `SM120` Hardware Telemetry)
@@ -63,7 +70,7 @@ flowchart LR
     C --> R["Roofline & Economics Analyzer\n(MBU/MFU · Little's Law · $/1M Goodput)"]
     P --> R
     Q --> R
-    G["Idle-Only GPU Lifecycle Guard\n(SKU Optimizer · Drive Archive · Auto-Unassign)"] -.-> V
+    G["GPU Telemetry & Runtime Guardrails\n(SKU Cost Model · Auto-Config · SLO Checks)"] -.-> V
 ```
 
 ---
@@ -73,7 +80,7 @@ flowchart LR
 - **4-Layer Production E2E Verification ([tests/test_e2e_vllm.py](tests/test_e2e_vllm.py)):** Validates `/health`, `/v1/models`, SSE streaming fidelity, **deterministic greedy quantization guardrails** (arithmetic + strict JSON to catch FP8 regressions/NaNs), Prometheus `/metrics` gauges, and SLO goodput with `preemptions == 0`.
 - **Jitter-Free Async Telemetry ([src/vllm_lab/metrics_scraper.py](src/vllm_lab/metrics_scraper.py)):** Synchronously awaits initial Prometheus counter snapshots before load dispatch (preventing short-sweep delta skew) and offloads blocking `nvidia-smi` subprocess polling via `asyncio.to_thread`.
 - **Controlled Single-Variable Ablation Matrix ([configs/experiments.yaml](configs/experiments.yaml)):** Explicitly disables hidden engine defaults in `00_baseline_bf16` (`--no-enable-prefix-caching --no-enable-chunked-prefill`), then isolates KV headroom, Chunked Prefill, Automatic Prefix Caching, FP8 weights, FP8 KV cache, and CUDA Graphs one variable at a time.
-- **Cross-Hardware Resilience & Cost Guardrails ([src/vllm_lab/credit_guard.py](src/vllm_lab/credit_guard.py), [tests/test_unit_core.py](tests/test_unit_core.py)):** Auto-adapts precision, context, attention backends, and chunk budgets safely across `SM75` (`T4`), `SM80` (`A100`), `SM89` (`L4`), `SM90` (`H100`), and `SM120` (`Blackwell G4`), backed by automated unit tests.
+- **Cross-Hardware Auto-Configuration & Budget Guardrails ([src/vllm_lab/credit_guard.py](src/vllm_lab/credit_guard.py), [tests/test_unit_core.py](tests/test_unit_core.py)):** Auto-adapts precision, context, attention backends, and chunk budgets safely across measured `SM75` (`T4`), `SM80` (`A100`), `SM89` (`L4`), and `SM120` (`Blackwell 96 GB`) GPUs, backed by automated GitHub Actions CI unit tests.
 - **First-Principles Systems Documentation:** Roofline equations, critical batch size $B^*$, GQA KV-cache byte formulas, 4-regime profiling attribution (`nsys` / `nvidia-smi dmon`), and queueing theory in **[docs/OPTIMIZATION_GUIDE.md](docs/OPTIMIZATION_GUIDE.md)** and **[docs/ROOFLINE_AND_QUEUEING_THEORY.md](docs/ROOFLINE_AND_QUEUEING_THEORY.md)**.
 
 ---
@@ -81,10 +88,19 @@ flowchart LR
 ## Methodology, Scope & Production Hardening Roadmap
 
 To maintain scientific rigor when interpreting these baselines:
-1. **Ablation Workloads vs. Bursty Production Traces:** Runs 001–005 use deterministic synthetic workloads (`balanced_chat`, `shared_prefix_rag`, `mixed_long_prefill`, `compute_kv_stress`) engineered to isolate one physical bottleneck at a time. `src/vllm_lab/workloads.py` and `src/vllm_lab/runner.py` now also support bimodal **`sharegpt_bursty`** traffic, **`--trials N`** multi-trial **95% bootstrap confidence intervals**, and **`--arrival-rate`** open-loop Poisson Little's Law sweeps (paired with **Lab 3**, ready to run on Blackwell G4).
-2. **Cloud VM Variance vs. Bare Metal:** Colab cloud VMs exhibit `±3–5%` host/boost-clock variance; bare-metal H100/B200 deployments should lock clocks (`nvidia-smi -lgc`) for `±1%` repeatability.
-3. **Quantization Validation Depth:** Runs 002, 004, and 005 verify online dynamic FP8 (`--quantization=fp8`) with deterministic greedy math & JSON smoke gates; **Lab 3** ([G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb](notebooks/G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb), *ready to run on Blackwell G4*) adds **`lm-eval` (`gsm8k` + `mmlu`)** quality-vs-goodput Pareto benchmarking across `BF16`, `FP8`, and Blackwell native **`NVFP4`**, plus `torch.profiler` / `nsys` kernel breakdowns.
+1. **Ablation Workloads vs. Bursty Production Traces:** Runs 001–005 use deterministic synthetic workloads (`balanced_chat`, `shared_prefix_rag`, `mixed_long_prefill`, `compute_kv_stress`) engineered to isolate one physical bottleneck at a time. `src/vllm_lab/workloads.py` and `src/vllm_lab/runner.py` now also support bimodal **`sharegpt_bursty`** traffic, **`--trials N`** multi-trial **95% bootstrap confidence intervals**, and **`--arrival-rate`** open-loop Poisson Little's Law sweeps (paired with **Lab 3**, ready to run on Blackwell 96 GB).
+2. **Hosted GPU VMs vs. Bare Metal:** Hosted GPU VMs exhibit `±3–5%` host/boost-clock variance; dedicated bare-metal deployments should lock clocks (`nvidia-smi -lgc`) for `±1%` repeatability.
+3. **Quantization Validation Depth:** Runs 002, 004, and 005 verify online dynamic FP8 (`--quantization=fp8`) with deterministic greedy math & JSON smoke gates; **Lab 3** ([G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb](notebooks/G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb), *ready-to-run next harness — no live NVFP4 numbers claimed yet*) adds **`lm-eval` (`gsm8k` + `mmlu`)** quality-vs-goodput Pareto benchmarking across `BF16`, `FP8`, and Blackwell native `NVFP4`, plus `torch.profiler` / `nsys` kernel breakdowns.
 4. **Next Engineering Milestones:** Multi-GPU Tensor Parallelism (`TP=2/4` over NVLink) vs. Data Parallelism replicas, Speculative Decoding (EAGLE / draft models), and Prefill–Decode Disaggregation profiling.
+
+---
+
+## Companion Inference Systems Repositories
+
+This benchmarking suite is part of a 3-pillar LLM Inference Systems portfolio:
+
+- **[`kv-aware-llm-router`](https://github.com/chaudharyshivangini/kv-aware-llm-router)** — *Distributed Serving Control Plane:* 16-token chained SHA-256 prefix fingerprinting, bounded LRU+TTL multi-replica affinity, sub-second vLLM Prometheus scraping, hard KV-pressure overflow shedding, and a 3-state circuit breaker.
+- **[`inference-drift-guard`](https://github.com/chaudharyshivangini/inference-drift-guard)** — *Continuous Inference Drift Proxy & CI Quality Gate:* Self-serving OpenAI-compatible reverse proxy (`vLLM`, `SGLang`, `TensorRT-LLM`, `TGI`, `LiteLLM`), adaptive `10% → 100%` traffic sampling on ArgoCD/K8s/`system_fingerprint` shifts, EMA drift velocity/acceleration + Bayesian HMM regime attribution, FastAPI + React/TS dashboard, and `--fail-on-drift` CI release gates.
 
 ---
 
@@ -115,9 +131,9 @@ vllm-blackwell-inference-bench/
 │   ├── build_lab2_notebook.py                       # Reproducible Lab 2 generator
 │   ├── build_lab3_notebook.py                       # Reproducible Lab 3 generator
 │   └── run_local_demo.sh                            # Zero-GPU local E2E demo via physics simulator
-├── src/vllm_lab/                                    # Streaming client, telemetry, runner (trials CI + Poisson), compare, credit guard
+├── src/vllm_lab/                                    # Streaming client, telemetry, runner (trials CI + Poisson), compare, guardrails
 ├── tests/                                           # GPU-free CI unit tests + live E2E serving suite
-└── ci/github-actions-ci.yml                         # Ready-to-enable GitHub Actions CI workflow
+└── ci/github-actions-ci.yml                         # Ready-to-enable GitHub Actions CI workflow (unit tests, notebook AST, YAML dry-run)
 ```
 
 ---
@@ -127,11 +143,11 @@ vllm-blackwell-inference-bench/
 ### 1. Run Locally Without a GPU (Unit Tests + Full Simulated E2E Harness)
 ```bash
 pip install -e ".[dev]"
-pytest -v tests/test_unit_core.py       # 13/13 unit tests (Prometheus, workloads, bootstrap CI, economics, Labs 1 & 3 guards)
+pytest -v tests/test_unit_core.py       # 13/13 unit tests (Prometheus, workloads, bootstrap CI, economics, notebook guards)
 bash scripts/run_local_demo.sh          # End-to-end baseline-vs-FP8 demo on local physics simulator
 ```
 
-### 2. Run on a Dedicated NVIDIA GPU Server (`Blackwell` / `A100` / `L4` / `T4` / `H100`)
+### 2. Run on a Dedicated NVIDIA GPU Server (`Blackwell SM120` / `A100` / `L4` / `T4`)
 ```bash
 bash scripts/check_gpu_env.sh
 python3 scripts/launch_vllm.py --experiment 00_baseline_bf16
@@ -141,11 +157,15 @@ python3 -m vllm_lab.runner --experiment 05_fp8_weights_and_kv --workload balance
 python3 -m vllm_lab.compare results/*.json --gpu-usd-per-hr 3.50 --out results/comparison.md
 ```
 
-### 3. Run in Google Colab
-Upload one of the standalone notebooks, select your GPU runtime, and click **Runtime → Run all**:
+<details>
+<summary><strong>Optional: Hosted Notebook Execution (Standalone Jupyter / Colab Notebooks)</strong></summary>
+
+Upload one of the standalone notebooks to a GPU runtime and execute all cells:
 - **Lab 1:** [vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb](notebooks/vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb) — Baseline → Chunked Prefill → APC → FP8
 - **Lab 2:** [G4_Blackwell_Lab2_Advanced_Serving.ipynb](notebooks/G4_Blackwell_Lab2_Advanced_Serving.ipynb) — 32B Wall, CUDA Graphs & Open-Loop Poisson
-- **Lab 3 (*Ready to Run — NVFP4 Pareto, `lm-eval`, `torch.profiler` & Bursty Trace CI*):** [G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb](notebooks/G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb)
+- **Lab 3 (*Ready-to-Run Next Harness — NVFP4 Pareto, `lm-eval`, `torch.profiler` & Bursty Trace CI*):** [G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb](notebooks/G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb)
 
-### 4. Publish & Share
-See the publish-ready LinkedIn, Substack/Medium, and HN/`r/LocalLLaMA` launch kit in **[docs/LAUNCH_POST_BLACKWELL_4GEN.md](docs/LAUNCH_POST_BLACKWELL_4GEN.md)** (strictly sourced from verified Runs 001–005).
+</details>
+
+### 3. Publish & Share
+See the publish-ready technical writeup kit in **[docs/LAUNCH_POST_BLACKWELL_4GEN.md](docs/LAUNCH_POST_BLACKWELL_4GEN.md)** (strictly sourced from verified Runs 001–005).

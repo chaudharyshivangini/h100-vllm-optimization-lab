@@ -1,10 +1,10 @@
 # Multi-Generation NVIDIA GPU + vLLM Progressive Optimization Experiment Matrix
-# Validated across Blackwell (SM120), Ampere (A100), Ada (L4), and Turing (T4); Hopper-ready.
+# Empirically validated across Blackwell (SM120), Ampere (A100 SM80), Ada (L4 SM89), and Turing (T4 SM75).
 # Each step intentionally changes ONE major variable from the previous step
 # so you can attribute every latency & throughput change scientifically.
 #
 # Default model: Qwen/Qwen2.5-7B-Instruct (ungated on Hugging Face, ~15GB BF16).
-# You can override the model at runtime with: --model meta-llama/Llama-3.1-8B-Instruct
+# You can override the model at runtime with: --model Qwen/Qwen2.5-14B-Instruct
 
 defaults:
   model: "Qwen/Qwen2.5-7B-Instruct"
@@ -20,7 +20,7 @@ experiments:
   00_baseline_bf16:
     lesson_step: "Step 0: Clean Baseline (BF16)"
     goal: "Establish a reproducible, honest baseline without hidden optimizations."
-    hypothesis: "Low C=1 latency (~5-7ms TPOT on H100 SXM5), but higher P99 ITL on mixed long prompts and lower max concurrency due to conservative KV cache."
+    hypothesis: "Low C=1 latency (~10.2ms TPOT on A100-80GB for 7B; ~21.6ms on Blackwell 96GB for 14B), but higher P99 ITL on mixed long prompts and lower max concurrency due to conservative KV cache."
     vllm_args:
       - "--dtype=bfloat16"
       - "--tensor-parallel-size=1"
@@ -30,15 +30,15 @@ experiments:
       - "--no-enable-prefix-caching"
       - "--no-enable-chunked-prefill"
     flag_explanations:
-      "--dtype=bfloat16": "Native H100 16-bit floating point; standard accuracy reference."
+      "--dtype=bfloat16": "Native 16-bit floating point on SM80/SM89/SM120; standard accuracy reference."
       "--gpu-memory-utilization=0.85": "Conservative baseline VRAM budget (leaves 15% unused)."
       "--no-enable-prefix-caching": "Explicitly disabled so Step 3 measures pure APC gain."
       "--no-enable-chunked-prefill": "Explicitly disabled so Step 2 measures pure chunking gain."
 
   01_kv_memory_tuned:
     lesson_step: "Step 1: KV Cache & Batching Headroom"
-    goal: "Give PagedAttention more HBM3 blocks so high concurrency avoids queueing/preemptions."
-    hypothesis: "C=1 latency stays identical, while C=32/64 throughput rises and waiting queue drops."
+    goal: "Give PagedAttention more VRAM blocks so high concurrency avoids queueing/preemptions."
+    hypothesis: "C=1 latency stays identical, while C=32/64/128 throughput rises and waiting queue drops."
     vllm_args:
       - "--dtype=bfloat16"
       - "--tensor-parallel-size=1"
@@ -48,13 +48,13 @@ experiments:
       - "--no-enable-prefix-caching"
       - "--no-enable-chunked-prefill"
     flag_explanations:
-      "--gpu-memory-utilization=0.92": "Adds ~5.6 GB of KV cache blocks on an 80GB H100."
+      "--gpu-memory-utilization=0.92": "Adds ~5.6–6.7 GB of KV cache blocks on 80–96 GB GPUs (A100 / Blackwell)."
       "--max-num-seqs=256": "Allows continuous batching up to 256 concurrent sequences."
 
   02_chunked_prefill:
     lesson_step: "Step 2: Chunked Prefill (Latency Smoothing)"
     goal: "Prevent long prompts from freezing active decode users."
-    hypothesis: "Dramatic drop in P99 ITL on mixed_long_prefill workload; better SM + HBM overlap."
+    hypothesis: "Dramatic drop in P99 ITL on mixed_long_prefill workload; better SM + memory bandwidth overlap."
     vllm_args:
       - "--dtype=bfloat16"
       - "--tensor-parallel-size=1"
@@ -71,7 +71,7 @@ experiments:
   03_prefix_caching:
     lesson_step: "Step 3: Automatic Prefix Caching (APC)"
     goal: "Reuse KV cache blocks for repeated system prompts / RAG documents."
-    hypothesis: "Massive TTFT drop (3x-10x) on shared_prefix_rag workload; TPOT unchanged."
+    hypothesis: "Massive TTFT drop (10x-45x) on shared_prefix_rag workload via Copy-on-Write KV sharing."
     vllm_args:
       - "--dtype=bfloat16"
       - "--tensor-parallel-size=1"
@@ -84,10 +84,10 @@ experiments:
     flag_explanations:
       "--enable-prefix-caching": "Hashes prompt token blocks and skips recomputing matching prefixes."
 
-  04_fp8_hopper:
-    lesson_step: "Step 4: H100 Hopper FP8 Weights & GEMM"
-    goal: "Unlock H100 2x FP8 Tensor Core TFLOPS and cut weight HBM3 reads in half."
-    hypothesis: "Both TTFT and TPOT improve ~1.4x-1.8x; verify correctness tests still pass!"
+  04_fp8_weights:
+    lesson_step: "Step 4: Native FP8 Weights & GEMM (Ada SM89 / Blackwell SM120)"
+    goal: "Unlock 2x FP8 Tensor Core TFLOPS and cut weight memory reads in half."
+    hypothesis: "Both TTFT and TPOT improve ~1.4x-1.8x; verify 4-layer correctness tests still pass!"
     vllm_args:
       - "--dtype=bfloat16"
       - "--quantization=fp8"
@@ -99,12 +99,12 @@ experiments:
       - "--max-num-batched-tokens=8192"
       - "--enable-prefix-caching"
     flag_explanations:
-      "--quantization=fp8": "Dynamic FP8 quantization (or use a pre-quantized FP8 checkpoint) for Hopper FP8 Tensor Cores."
+      "--quantization=fp8": "Dynamic FP8 quantization (or a pre-quantized FP8 checkpoint) for SM89/SM120 FP8 Tensor Cores."
 
   05_fp8_weights_and_kv:
     lesson_step: "Step 5: FP8 Weights + FP8 KV Cache (Max Capacity)"
     goal: "Double KV cache token capacity and cut attention KV bandwidth in half."
-    hypothesis: "Best high-concurrency throughput & goodput with lowest KV cache % utilization."
+    hypothesis: "Best high-concurrency throughput & SLO goodput with lowest KV cache % utilization."
     vllm_args:
       - "--dtype=bfloat16"
       - "--quantization=fp8"
@@ -121,9 +121,9 @@ experiments:
       "--max-num-seqs=512": "Take advantage of the doubled KV cache capacity for higher batch sizes."
 
   06_70b_tp2_fp8_reference:
-    lesson_step: "Bonus: Multi-H100 NVLink (70B Model, TP=2, FP8)"
-    goal: "Demonstrate Tensor Parallelism across 2x H100 SXM5 over 900 GB/s NVLink."
-    hypothesis: "70B FP8 (~70GB weights) fits cleanly on 2x 80GB H100 with generous KV cache."
+    lesson_step: "Optional Reference: Multi-GPU Tensor Parallelism (70B Model, TP=2, FP8)"
+    goal: "Reference config for Tensor Parallelism across 2x 80-96 GB GPUs over NVLink."
+    hypothesis: "70B FP8 (~70 GB weights) fits cleanly across 2x 80-96 GB GPUs with generous KV cache."
     model_override: "neuralmagic/Meta-Llama-3.1-70B-Instruct-FP8"
     vllm_args:
       - "--tensor-parallel-size=2"
@@ -134,4 +134,4 @@ experiments:
       - "--enable-prefix-caching"
       - "--kv-cache-dtype=fp8"
     flag_explanations:
-      "--tensor-parallel-size=2": "Shards layers across 2 H100 GPUs; requires NVLink for low all-reduce latency."
+      "--tensor-parallel-size=2": "Shards layers across 2 GPUs; requires NVLink for low all-reduce latency."
