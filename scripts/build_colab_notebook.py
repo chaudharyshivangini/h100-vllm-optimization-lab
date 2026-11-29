@@ -420,6 +420,350 @@ report_credit_usage("Ready to Load Engine")
     # ------------------------------------------------------------------
     # Cell 4: Core Lab Engine
     # ------------------------------------------------------------------
+    # ------------------------------------------------------------------
+    # Optional: DriftGuard Self-Serving Config Tune-In & Derivative Engine
+    # ------------------------------------------------------------------
+    cells.append(
+        md_cell(
+            """
+### Optional: Enable DriftGuard (Self-Serving Config Tune-In & Derivative Drift Engine)
+
+Automatically tracks real inference output drift **$D(t)$**, velocity **$dD/dt$**, and acceleration **$d^2D/dt^2$** every time `server.start(...)` changes vLLM flags or `run_sweep(...)` steps through concurrency levels.
+
+- **Live Dashboard Mode:** Run `make dev-api`, `make dev-web`, and `cloudflared tunnel --url http://localhost:8000` in `inference-drift-guard`, then paste the `https://....trycloudflare.com` URL into `DRIFTGUARD_API_URL` below.
+- **Standalone Colab Mode:** Leave `DRIFTGUARD_API_URL = ""` — works out of the box with zero extra installs and saves `driftguard_trace.json` + `driftguard_derivatives.png` into `/content/vllm_lab_results` (archived to Google Drive by Module 7).
+"""
+        )
+    )
+
+    cells.append(
+        code_cell(
+            r'''
+# === DriftGuard Integration Controls ===
+ENABLE_DRIFTGUARD = True
+DRIFTGUARD_API_URL = ""  # Optional: e.g. "https://your-tunnel.trycloudflare.com"
+DRIFTGUARD_ENDPOINT_NAME = "colab-vllm-lab"
+
+import hashlib
+import json as _dg_json
+import math as _dg_math
+import re as _dg_re
+from collections import Counter as _dg_Counter
+from datetime import datetime as _dg_dt, timedelta as _dg_td, timezone as _dg_tz
+from pathlib import Path as _dg_Path
+
+import httpx as _dg_httpx
+
+
+def _dg_parse_vllm_args(model_name: str, vllm_args: list[str], engine_version: str, gpu: str) -> dict:
+    flags = {"gpu": gpu, "chunked_prefill": False, "prefix_caching": False}
+    dtype = "float16"
+    quant = None
+    i = 0
+    while i < len(vllm_args):
+        raw = vllm_args[i].strip()
+        if not raw.startswith("--"):
+            i += 1
+            continue
+        if "=" in raw:
+            k, v = raw[2:].split("=", 1)
+        elif i + 1 < len(vllm_args) and not vllm_args[i + 1].startswith("--"):
+            k, v = raw[2:], vllm_args[i + 1]
+            i += 1
+        else:
+            k, v = raw[2:], True
+        if k == "dtype":
+            dtype = str(v)
+            flags["dtype"] = dtype
+        elif k == "quantization":
+            quant = str(v)
+        elif k == "enable-chunked-prefill":
+            flags["chunked_prefill"] = True
+        elif k == "no-enable-chunked-prefill":
+            flags["chunked_prefill"] = False
+        elif k == "enable-prefix-caching":
+            flags["prefix_caching"] = True
+        elif k == "no-enable-prefix-caching":
+            flags["prefix_caching"] = False
+        else:
+            flags[k.replace("-", "_")] = v
+        i += 1
+    return {
+        "model_name": model_name,
+        "model_version": "hf-main",
+        "serving_engine": "vllm",
+        "engine_version": engine_version,
+        "quantization": quant or dtype,
+        "endpoint_url": "http://127.0.0.1:8000/v1",
+        "extra_metadata": flags,
+    }
+
+
+def _dg_hash_cfg(profile: dict) -> str:
+    raw = _dg_json.dumps(profile, sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(raw).hexdigest()[:12]
+
+
+class ColabDriftTracker:
+    """Zero-friction DriftGuard hook for VLLMServerManager + run_sweep."""
+
+    def __init__(self, enabled: bool = True, api_url: str = "", endpoint_name: str = "colab-vllm-lab") -> None:
+        self.enabled = enabled
+        self.api_url = api_url.strip().rstrip("/")
+        self.endpoint_name = endpoint_name
+        self.endpoint_id: str | None = None
+        self._bridge = None
+        self._clock = _dg_dt.now(_dg_tz.utc).replace(second=0, microsecond=0)
+        self._prev_profile: dict | None = None
+        self._prev_hash: str | None = None
+        self.tune_mode = "watching"
+        self.sampling_rate = 0.10
+        self.config_changes: list[dict] = []
+        self.series: list[dict] = []
+        self._baseline_centroid: _dg_Counter | None = None
+        self._baseline_len = 100.0
+        self._baseline_lat = 100.0
+        self._ema_drift: float | None = None
+
+        if self.enabled and not self.api_url:
+            try:
+                from driftguard import VLLMLabBridge
+                out_dir = _dg_Path(globals().get("RESULTS_DIR", "/content/vllm_lab_results"))
+                out_dir.mkdir(parents=True, exist_ok=True)
+                self._bridge = VLLMLabBridge(
+                    endpoint_name=self.endpoint_name,
+                    db_path=str(out_dir / "t4_vllm_drift.db"),
+                )
+                print("[DriftGuard] Using local driftguard SDK -> t4_vllm_drift.db")
+            except ImportError:
+                print("[DriftGuard] Built-in Colab derivative tracker active (set DRIFTGUARD_API_URL for live dashboard)")
+        elif self.enabled and self.api_url:
+            print(f"[DriftGuard] Live streaming enabled -> {self.api_url}")
+
+    def _get_vllm_ver(self) -> str:
+        try:
+            import vllm
+            return str(getattr(vllm, "__version__", "unknown"))
+        except Exception:
+            return "unknown"
+
+    def _get_gpu_name(self) -> str:
+        return str(globals().get("gpu_name", "NVIDIA-T4"))
+
+    def on_vllm_start(self, experiment: str, model: str, vllm_args: list[str]) -> None:
+        if not self.enabled:
+            return
+        vllm_ver = self._get_vllm_ver()
+        gpu = self._get_gpu_name()
+        profile = _dg_parse_vllm_args(model, vllm_args, vllm_ver, gpu)
+        cfg_hash = _dg_hash_cfg(profile)
+
+        if self.api_url:
+            try:
+                if not self.endpoint_id:
+                    r = _dg_httpx.post(
+                        f"{self.api_url}/api/endpoints",
+                        json={
+                            "name": self.endpoint_name,
+                            "environment": "colab-gpu",
+                            "upstream_url": "http://127.0.0.1:8000/v1",
+                            "base_sampling_rate": 0.10,
+                            "config": profile,
+                        },
+                        timeout=20.0,
+                    )
+                    r.raise_for_status()
+                    ep = r.json()
+                    self.endpoint_id = ep["id"]
+                    print(f"[DriftGuard] Registered endpoint {self.endpoint_id} ({ep['tune_mode'].upper()} 10%)")
+                else:
+                    r = _dg_httpx.post(
+                        f"{self.api_url}/api/endpoints/{self.endpoint_id}/config",
+                        json={"config": profile, "note": f"vLLM lab: {experiment}"},
+                        timeout=20.0,
+                    )
+                    r.raise_for_status()
+                    data = r.json()
+                    ep = data["endpoint"]
+                    chg = data.get("change_event")
+                    self.tune_mode = ep["tune_mode"]
+                    self.sampling_rate = ep["current_sampling_rate"]
+                    if chg:
+                        self.config_changes.append({"bucket_index": len(self.series), **chg})
+                        print(f"[DriftGuard] CONFIG CHANGE -> {self.tune_mode.upper()} ({int(self.sampling_rate*100)}%) | {chg['changed_dimensions']}")
+            except Exception as exc:
+                print(f"[DriftGuard WARN] Remote config push failed (continuing lab): {exc}")
+        elif self._bridge is not None:
+            ep, chg = self._bridge.on_vllm_start(
+                experiment=experiment,
+                model=model,
+                vllm_args=vllm_args,
+                vllm_version=vllm_ver,
+                gpu_name=gpu,
+            )
+            self.tune_mode = ep.tune_mode.value
+            self.sampling_rate = ep.current_sampling_rate
+            if chg is not None:
+                self.config_changes.append({"bucket_index": len(self.series), **chg.model_dump(mode="json")})
+                print(f"[DriftGuard] CONFIG CHANGE -> {self.tune_mode.upper()} ({int(self.sampling_rate*100)}%) | {chg.changed_dimensions}")
+
+        if self._prev_hash is not None and cfg_hash != self._prev_hash:
+            diffs = []
+            if self._prev_profile["model_name"] != profile["model_name"]:
+                diffs.append(f"model: {self._prev_profile['model_name']} -> {profile['model_name']}")
+            if self._prev_profile["quantization"] != profile["quantization"]:
+                diffs.append(f"quantization: {self._prev_profile['quantization']} -> {profile['quantization']}")
+            for k in sorted(set(self._prev_profile["extra_metadata"]) | set(profile["extra_metadata"])):
+                bv, cv = self._prev_profile["extra_metadata"].get(k), profile["extra_metadata"].get(k)
+                if bv != cv:
+                    diffs.append(f"{k}: {bv} -> {cv}")
+            self.tune_mode = "tuned_in"
+            self.sampling_rate = 1.0
+            if not self.api_url and self._bridge is None:
+                self.config_changes.append({
+                    "experiment": experiment,
+                    "bucket_index": len(self.series),
+                    "changed_dimensions": diffs,
+                    "new_hash": cfg_hash,
+                })
+                print(f"[DriftGuard] AUTO TUNE-IN (100% capture) on {experiment} | {diffs}")
+
+        self._prev_profile = profile
+        self._prev_hash = cfg_hash
+
+    def record_sweep_batch(self, experiment: str, workload: str, concurrency: int, samples: list, metrics: list) -> None:
+        if not self.enabled or not metrics:
+            return
+
+        events = []
+        for idx, m in enumerate(metrics):
+            s = samples[idx] if idx < len(samples) else None
+            prompt_preview = str(s.messages[-1]["content"])[:140] if (s and getattr(s, "messages", None)) else ""
+            out = str(getattr(m, "output_text", "") or "").strip()
+            expects_json = "json" in prompt_preview.lower()
+            json_valid = None
+            if expects_json:
+                try:
+                    _dg_json.loads(out)
+                    json_valid = True
+                except Exception:
+                    json_valid = False
+            events.append({
+                "endpoint_id": self.endpoint_id or "local",
+                "timestamp": (self._clock + _dg_td(seconds=idx * 4)).isoformat(),
+                "config_hash": self._prev_hash or "",
+                "prompt_preview": prompt_preview,
+                "output_text": out,
+                "expected_json": expects_json,
+                "json_valid": json_valid,
+                "latency_ms": float(getattr(m, "e2e_ms", 0.0)),
+                "prompt_tokens": int(getattr(m, "prompt_tokens", 0)),
+                "completion_tokens": int(getattr(m, "output_tokens", 0)),
+                "finish_reason": getattr(m, "finish_reason", None),
+                "error": getattr(m, "error", None),
+            })
+
+        self._clock += _dg_td(minutes=5)
+
+        if self.api_url and self.endpoint_id:
+            try:
+                r = _dg_httpx.post(
+                    f"{self.api_url}/api/endpoints/{self.endpoint_id}/traffic",
+                    json={"events": events},
+                    timeout=20.0,
+                )
+                r.raise_for_status()
+                an = r.json()
+                self.series = an["series"]
+                self.tune_mode = an["endpoint"]["tune_mode"]
+                self.sampling_rate = an["endpoint"]["current_sampling_rate"]
+                print(
+                    f"  [DriftGuard] {experiment} ({workload} C={concurrency}) | "
+                    f"D(t)={an['current_drift_index']:.3f} | dD/dt={an['current_velocity']:+.3f} | "
+                    f"d2D/dt2={an['current_acceleration']:+.3f} | {self.tune_mode.upper()} ({int(self.sampling_rate*100)}%)"
+                )
+                return
+            except Exception as exc:
+                print(f"  [DriftGuard WARN] Remote traffic push failed: {exc}")
+
+        if self._bridge is not None:
+            an = self._bridge.record_sweep_results(samples, metrics)
+            self.series = [p.model_dump(mode="json") for p in an.series]
+            self.tune_mode = an.endpoint.tune_mode.value
+            self.sampling_rate = an.endpoint.current_sampling_rate
+            print(
+                f"  [DriftGuard] {experiment} ({workload} C={concurrency}) | "
+                f"D(t)={an.current_drift_index:.3f} | dD/dt={an.current_velocity:+.3f} | "
+                f"d2D/dt2={an.current_acceleration:+.3f} | {self.tune_mode.upper()} ({int(self.sampling_rate*100)}%)"
+            )
+            return
+
+        texts = [e["output_text"] for e in events if e["output_text"]]
+        bag = _dg_Counter()
+        for t in texts:
+            bag.update(_dg_re.findall(r"[a-z0-9_]+", t.lower()))
+            if "```" in t:
+                bag["__fence__"] += 3
+        avg_len = sum(max(1, len(e["output_text"])) for e in events) / len(events)
+        avg_lat = sum(e["latency_ms"] for e in events) / len(events)
+        err_rate = sum(1 for e in events if e["error"] or e["json_valid"] is False) / len(events)
+
+        if self._baseline_centroid is None:
+            self._baseline_centroid = bag
+            self._baseline_len = avg_len
+            self._baseline_lat = max(avg_lat, 1.0)
+
+        dot = sum(v * self._baseline_centroid[k] for k, v in bag.items() if k in self._baseline_centroid)
+        na = _dg_math.sqrt(sum(v * v for v in bag.values()))
+        nb = _dg_math.sqrt(sum(v * v for v in self._baseline_centroid.values()))
+        sem_shift = 0.0 if (na == 0 or nb == 0) else max(0.0, min(1.0, 1.0 - dot / (na * nb)))
+        len_shift = min(1.0, abs(avg_len - self._baseline_len) / max(self._baseline_len, 1.0))
+        lat_shift = min(1.0, max(0.0, (avg_lat - self._baseline_lat) / max(self._baseline_lat, 1.0)))
+        raw_d = round(min(1.0, 0.45 * sem_shift + 0.35 * err_rate + 0.12 * len_shift + 0.08 * lat_shift), 4)
+        self._ema_drift = raw_d if self._ema_drift is None else round(0.45 * raw_d + 0.55 * self._ema_drift, 4)
+
+        prev_d = self.series[-1]["drift_index"] if self.series else self._ema_drift
+        prev_v = self.series[-1]["first_derivative"] if self.series else 0.0
+        vel = round(self._ema_drift - prev_d, 4)
+        acc = round(vel - prev_v, 4)
+        if vel >= 0.11 or self._ema_drift >= 0.25:
+            self.tune_mode, self.sampling_rate = "alerting", 1.0
+        elif vel >= 0.055 or self._ema_drift >= 0.12:
+            self.tune_mode, self.sampling_rate = "tuned_in", 0.75
+        else:
+            self.tune_mode, self.sampling_rate = "watching", 0.10
+
+        point = {
+            "bucket_label": f"{experiment[:10]}·C{concurrency}",
+            "experiment": experiment,
+            "workload": workload,
+            "concurrency": concurrency,
+            "drift_index": self._ema_drift,
+            "first_derivative": vel,
+            "second_derivative": acc,
+            "semantic_shift": round(sem_shift, 4),
+            "format_error_rate": round(err_rate, 4),
+        }
+        self.series.append(point)
+        print(
+            f"  [DriftGuard] {experiment} ({workload} C={concurrency}) | "
+            f"D(t)={self._ema_drift:.3f} | dD/dt={vel:+.3f} | d2D/dt2={acc:+.3f} | "
+            f"{self.tune_mode.upper()} ({int(self.sampling_rate*100)}%)"
+        )
+        out_path = _dg_Path(globals().get("RESULTS_DIR", "/content/vllm_lab_results")) / "driftguard_trace.json"
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(_dg_json.dumps({"config_changes": self.config_changes, "series": self.series}, indent=2))
+
+
+drift_tracker = ColabDriftTracker(
+    enabled=ENABLE_DRIFTGUARD,
+    api_url=DRIFTGUARD_API_URL,
+    endpoint_name=DRIFTGUARD_ENDPOINT_NAME,
+)
+'''
+        )
+    )
+
     cells.append(
         md_cell(
             """
@@ -542,6 +886,8 @@ class VLLMServerManager:
                 r = httpx.get(f"{self.base_url}/health", timeout=2.0)
                 if r.status_code == 200:
                     print(f"[server] READY in {time.monotonic() - t0:.1f}s -> {self.base_url}")
+                    if "drift_tracker" in globals() and drift_tracker is not None:
+                        drift_tracker.on_vllm_start(experiment=experiment, model=model, vllm_args=vllm_args)
                     return
             except httpx.HTTPError:
                 pass
@@ -1032,6 +1378,14 @@ async def run_sweep(
             res = await asyncio.gather(*(_worker(s) for s in samples))
             wall_s = max(1e-6, time.perf_counter() - t0)
             tel = await collector.stop()
+            if "drift_tracker" in globals() and drift_tracker is not None:
+                drift_tracker.record_sweep_batch(
+                    experiment=experiment,
+                    workload=workload,
+                    concurrency=c,
+                    samples=samples,
+                    metrics=res,
+                )
 
             oks = [r for r in res if r.ok]
             errs = [r for r in res if not r.ok]
@@ -1226,9 +1580,35 @@ Runs automatically on **H100 (SM90)** or **L4 (SM89)**! Re-runs the full E2E cor
     cells.append(
         code_cell(
             """
+RUN_T4_AWQ_DRIFT_STEP = True  # On T4 (SM75), test 4-bit AWQ quantization drift since native FP8 requires L4/H100/Blackwell
+
 if not SUPPORTS_FP8:
-    print(f"[SKIP] Native FP8 requires H100 (SM90) or L4 (SM89). Current GPU is {gpu_name} (SM{cc_major}{cc_minor}).")
-    print("       Tip: To practice FP8 at ~3x lower Colab credit burn, switch runtime to L4 GPU!")
+    print(f"[INFO] Native FP8 requires H100 (SM90), L4 (SM89), or Blackwell (SM120). Current GPU is {gpu_name} (SM{cc_major}{cc_minor}).")
+    if RUN_T4_AWQ_DRIFT_STEP and "Qwen2.5-3B" in MODEL_ID:
+        awq_model = "Qwen/Qwen2.5-3B-Instruct-AWQ"
+        print(f"       Running T4-compatible 4-bit AWQ quantization step ({awq_model}) to measure real quantization drift!")
+        server.start(
+            experiment="04_awq_4bit_t4",
+            model=awq_model,
+            vllm_args=[
+                f"--dtype={BASELINE_DTYPE}",
+                "--quantization=awq",
+                "--tensor-parallel-size=1",
+                "--gpu-memory-utilization=0.90",
+                f"--max-model-len={MAX_MODEL_LEN}",
+                "--max-num-seqs=128",
+                "--enable-chunked-prefill",
+                f"--max-num-batched-tokens={CHUNKED_BATCH_TOKENS}",
+                "--enable-prefix-caching",
+            ],
+        )
+        print("\\n--- Re-Running E2E Correctness Guardrail on T4 AWQ 4-bit! ---")
+        await run_e2e_test_suite()
+        await run_sweep("04_awq_4bit_t4", workload="balanced_chat")
+        await run_sweep("04_awq_4bit_t4", workload="shared_prefix_rag")
+        report_credit_usage("After T4 AWQ 4-bit Drift Experiment")
+    else:
+        print("       Tip: Set RUN_T4_AWQ_DRIFT_STEP = True (with Qwen2.5-3B) to measure 4-bit AWQ drift on T4, or switch to L4 for FP8.")
 else:
     server.start(
         experiment="05_fp8_weights_and_kv",
@@ -1420,6 +1800,55 @@ for wl, group in by_wl.items():
     plt.tight_layout()
     fig.savefig(RESULTS_DIR / f"plot_{wl}.png", dpi=150, bbox_inches="tight")
     plt.show()
+"""
+        )
+    )
+
+    cells.append(
+        code_cell(
+            """
+# === DriftGuard Derivative Analysis Plot (D(t), dD/dt, d²D/dt²) ===
+if "drift_tracker" in globals() and drift_tracker.enabled and drift_tracker.series:
+    import matplotlib.pyplot as plt
+
+    s = drift_tracker.series
+    xs = list(range(len(s)))
+    xlabels = [p.get("bucket_label", f"t{i}") for i, p in enumerate(s)]
+    d_vals = [p["drift_index"] for p in s]
+    v_vals = [p["first_derivative"] for p in s]
+    a_vals = [p["second_derivative"] for p in s]
+
+    fig, (ax1, ax2) = plt.subplots(2, 1, figsize=(13, 6.5), sharex=True)
+    fig.suptitle(f"DriftGuard Real-Traffic Derivatives ({gpu_name} | {MODEL_ID})", fontsize=13, fontweight="bold")
+
+    ax1.plot(xs, d_vals, marker="o", linewidth=2, color="#0284c7", label="Drift Index D(t)")
+    ax1.axhline(0.25, color="#ef4444", linestyle="--", alpha=0.6, label="Fail Gate (0.25)")
+    ax1.set_ylabel("Drift Index D(t)")
+    ax1.grid(True, alpha=0.25)
+    ax1.legend()
+
+    ax2.plot(xs, v_vals, marker="o", linewidth=2, color="#f97316", label="1st Derivative dD/dt (Velocity)")
+    ax2.plot(xs, a_vals, marker="s", linestyle="--", linewidth=1.7, color="#9333ea", label="2nd Derivative d²D/dt² (Acceleration)")
+    ax2.axhline(0.0, color="#64748b", linewidth=0.9)
+    ax2.set_ylabel("Derivative / Bucket")
+    ax2.set_xticks(xs)
+    ax2.set_xticklabels(xlabels, rotation=35, ha="right", fontsize=8)
+    ax2.grid(True, alpha=0.25)
+    ax2.legend()
+
+    for chg in drift_tracker.config_changes:
+        idx = chg.get("bucket_index")
+        if idx is not None and 0 <= idx < len(xs):
+            ax1.axvline(idx, color="#f59e0b", linestyle=":", linewidth=1.6)
+            ax2.axvline(idx, color="#f59e0b", linestyle=":", linewidth=1.6)
+
+    plt.tight_layout()
+    out_png = RESULTS_DIR / "driftguard_derivatives.png"
+    fig.savefig(out_png, dpi=140, bbox_inches="tight")
+    plt.show()
+    print(f"[DriftGuard] Saved derivative chart -> {out_png}")
+else:
+    print("[DriftGuard] No traffic series recorded (enable ENABLE_DRIFTGUARD = True to capture).")
 """
         )
     )
