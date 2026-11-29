@@ -11,11 +11,24 @@ Designed around **first-principles GPU systems engineering** (roofline MBU/MFU a
 
 ---
 
-## Headline Verified Hardware Results (4 NVIDIA GPU Generations)
+## Headline Verified Hardware Results (4 NVIDIA GPU Generations · 5 Real Runs)
 
 > Full reproducible logs, hardware fingerprints, and systems post-mortems live in **[benchmarks/README.md](benchmarks/README.md)**.
 
-### Run 004 (Flagship) — `14B` Roofline, KV-Thrashing Rescue & `15×` RAG Speedup on `NVIDIA RTX PRO 6000 Blackwell 96 GB` (Colab G4, `SM120`)
+### Run 005 (Lab 2 Flagship) — `32B` BF16 vs. FP8, CUDA Graphs vs. `--enforce-eager` & Open-Loop Poisson Little's Law on `RTX PRO 6000 Blackwell 96 GB` (`SM120`)
+
+![Blackwell G4 32B BF16 vs FP8 Eager vs FP8 CUDA Graphs](benchmarks/assets/run005_g4_32b_lab2/g4_32b_bf16_fp8_cudagraphs.png)
+![Blackwell G4 32B Open-Loop Poisson Queueing and Little's Law](benchmarks/assets/run005_g4_32b_lab2/g4_32b_poisson_littles_law.png)
+
+| Experiment (`Qwen/Qwen2.5-32B-Instruct`, `C = 48`) | `C=1` TPOT | `C=48` Out tok/s | vs BF16 | TTFT p95 | TPOT p95 | ITL p99 | KV Peak % | Goodput | CU / 1M Tok |
+| --- | ---: | ---: | :---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `01_32b_bf16_chat` (`65.5 GB`) | **47.3 ms** *(86.5% MBU)* | 894.4 | baseline | 491.6 ms | 50.8 ms *(>35ms SLO)* | 50.9 ms | 9.3% | **0.0%** | ∞ |
+| `02_32b_fp8_eager` (`--enforce-eager`) | 27.0 ms | 1,513.0 | +69.2% | 282.3 ms | 28.9 ms | 31.0 ms | **2.1%** (`4.4×` less) | **100.0%** | 2.29 |
+| `03_32b_fp8_cudagraphs_chat` | **25.2 ms** (`-46.7%`) | **1,649.9** | **+84.5%** | **277.6 ms** | **26.7 ms** | **29.2 ms** | **2.2%** | **100.0%** | **2.10** (`-8.3%` vs eager) |
+
+- **Open-Loop Poisson Validation (332 requests, $\lambda = 1 \to 10\text{ req/s}$):** **100.0% SLO Goodput** (`TTFT p99 = 82 ms`, `WaitPeak = 0`) with **Little's Law ($L = \lambda \cdot W$)** matching live Prometheus `running + waiting` almost identically (`2.7 vs 2.7`, `5.9 vs 5.7`, `10.7 vs 10.3`, **`15.5 vs 15.2`**). Full report in [Run 005](benchmarks/runs/2026-11-29_g4_blackwell_96gb_32b_cudagraphs_poisson.md).
+
+### Run 004 (Lab 1 Flagship) — `14B` Roofline, KV-Thrashing Rescue & `15×` RAG Speedup on `NVIDIA RTX PRO 6000 Blackwell 96 GB` (Colab G4, `SM120`)
 
 ![Blackwell G4 Shared Prefix RAG 15x Throughput Staircase](benchmarks/assets/run004_g4_blackwell/g4_shared_prefix_rag.png)
 ![Blackwell G4 Compute and KV Stress Thrashing Rescue](benchmarks/assets/run004_g4_blackwell/g4_compute_kv_stress.png)
