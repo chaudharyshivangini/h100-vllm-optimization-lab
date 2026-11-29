@@ -75,6 +75,7 @@ import os, shutil, subprocess, threading, time, torch, platform
 from dataclasses import dataclass, field
 
 IDLE_DISCONNECT_MINUTES = 12
+REQUIRE_G4_BLACKWELL = True   # True = if Colab falls back to T4/L4/A100, immediately release GPU (0 CU wasted)!
 assert torch.cuda.is_available(), "No GPU detected! Select G4 (Blackwell 96GB) or H100 GPU."
 
 gpu_name = torch.cuda.get_device_name(0)
@@ -84,6 +85,16 @@ vram_gb = torch.cuda.get_device_properties(0).total_memory / (1024 ** 3)
 SUPPORTS_FP8 = (cc_major, cc_minor) >= (8, 9)
 IS_BLACKWELL = "BLACKWELL" in gpu_name.upper() or "RTX PRO" in gpu_name.upper() or "6000" in gpu_name.upper() or cc_major >= 12
 IS_H100 = "H100" in gpu_name.upper()
+
+if REQUIRE_G4_BLACKWELL and not IS_BLACKWELL:
+    print(f"[G4-GUARD] Colab fell back to '{gpu_name}' ({vram_gb:.1f} GB) instead of G4 Blackwell!")
+    print("[G4-GUARD] Immediately releasing fallback runtime to protect your credits (set REQUIRE_G4_BLACKWELL=False to allow other GPUs).")
+    try:
+        from google.colab import runtime
+        runtime.unassign()
+    except Exception:
+        pass
+    raise RuntimeError(f"Expected G4 Blackwell GPU, got {gpu_name}. Runtime unassigned cleanly.")
 
 BW_TB_S = 3.35 if IS_H100 else (1.60 if IS_BLACKWELL else (2.04 if "A100" in gpu_name.upper() else 0.30))
 PEAK_BF16_TFLOPS = 989.0 if IS_H100 else (504.0 if IS_BLACKWELL else (312.0 if "A100" in gpu_name.upper() else 121.0))
