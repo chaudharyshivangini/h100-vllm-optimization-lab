@@ -57,7 +57,7 @@ def wait_for_health(base_url: str, proc: subprocess.Popen[bytes], timeout_s: int
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Launch vLLM for an H100 optimization experiment.")
+    parser = argparse.ArgumentParser(description="Launch vLLM for a controlled GPU optimization experiment.")
     parser.add_argument("--experiment", default="00_baseline_bf16", help="Experiment name from configs/experiments.yaml")
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to experiments.yaml")
     parser.add_argument("--model", default=None, help="Override Hugging Face model ID")

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Pre-flight hardware & software fingerprint for H100 + vLLM benchmarking.
+# Pre-flight hardware & software fingerprint for multi-generation GPU + vLLM benchmarking.
 # Always run this before recording a baseline so your results are reproducible.
 
 set -euo pipefail
@@ -9,7 +9,7 @@ mkdir -p "${OUT_DIR}"
 SNAPSHOT_FILE="${OUT_DIR}/env_snapshot.txt"
 
 echo "============================================================"
-echo " H100 + vLLM Pre-Flight Environment Check"
+echo " NVIDIA GPU + vLLM Pre-Flight Environment Check"
 echo "============================================================"
 
 {
@@ -22,18 +22,32 @@ echo "============================================================"
     echo "--- GPU Inventory ---"
     nvidia-smi --query-gpu=index,name,compute_cap,memory.total,power.limit,clocks.max.sm,driver_version --format=csv
     echo ""
-    echo "--- GPU Topology (Check for NVLink NV18 on H100 SXM5!) ---"
+    echo "--- GPU Topology ---"
     nvidia-smi topo -m || true
     echo ""
 
-    # Verify Compute Capability 9.0 (Hopper H100) for FP8 Tensor Cores
     CAP=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader | head -n 1 | tr -d ' ')
     echo "Detected Compute Capability: ${CAP}"
-    if [[ "${CAP}" == "9.0" ]]; then
-      echo "[OK] NVIDIA Hopper (SM90) detected -> FP8 Tensor Cores & FlashAttention-3 supported."
-    else
-      echo "[WARN] Compute capability is ${CAP} (not 9.0 Hopper). FP8 performance/support may differ."
-    fi
+    case "${CAP}" in
+      12.0|10.0)
+        echo "[OK] NVIDIA Blackwell (SM${CAP//./}) detected -> Native FP8 & NVFP4 Tensor Cores supported."
+        ;;
+      9.0)
+        echo "[OK] NVIDIA Hopper (SM90) detected -> Native FP8 Tensor Cores & FlashAttention-3 supported."
+        ;;
+      8.9)
+        echo "[OK] NVIDIA Ada Lovelace (SM89) detected -> Native FP8 Tensor Cores supported."
+        ;;
+      8.0)
+        echo "[OK] NVIDIA Ampere (SM80) detected -> Native BF16 & FlashAttention-2 supported (no native FP8)."
+        ;;
+      7.5)
+        echo "[OK] NVIDIA Turing (SM75) detected -> FP16 only (BF16/FP8 unsupported; use FP16 + Triton/XFormers)."
+        ;;
+      *)
+        echo "[INFO] Compute capability ${CAP} detected -> verify precision and attention backend support."
+        ;;
+    esac
   else
     echo "[WARN] nvidia-smi not found. You are likely on a non-GPU machine (e.g. macOS)."
     echo "       Use 'bash scripts/run_local_demo.sh' for local CPU-only CI/smoke verification."

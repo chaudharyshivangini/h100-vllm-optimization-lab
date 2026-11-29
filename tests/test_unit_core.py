@@ -53,8 +53,8 @@ def test_workloads_generate_expected_shapes(workload: str) -> None:
 
 
 def test_colab_notebook_multi_sku_invariants() -> None:
-    """Verify generated Colab notebook contains cross-hardware safety guards for T4, L4, A100-40/80GB, and H100."""
-    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "H100_vLLM_Optimization_Lab.ipynb"
+    """Verify generated Colab notebook contains cross-hardware safety guards for T4, L4, A100-40/80GB, Blackwell G4, and H100."""
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb"
     nb = json.loads(nb_path.read_text(encoding="utf-8"))
     all_code = "\n".join("".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code")
     # 1. CreditGuard never blocks active sweeps by default

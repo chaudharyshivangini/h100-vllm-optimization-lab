@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """
 Builds a self-contained, credit-efficient Google Colab notebook for running
-the H100 + vLLM End-to-End Baseline & Optimization Learning Lab on real GPU hardware.
+the vLLM Multi-Generation GPU Optimization & Benchmarking Suite on real GPU hardware.
 
 Key Colab Credit-Saving Optimizations:
 - Fast `uv pip install` with live progress (no `-q` silence, no wasted PyTorch reinstalls)
@@ -11,7 +11,7 @@ Key Colab Credit-Saving Optimizations:
 - Automatic GPU SKU adaptation (L4 SM89 supports FP8 at ~3x lower credit burn than H100!)
 - Clean server shutdown + one-click `runtime.unassign()` cell to stop billing immediately
 
-Output: notebooks/H100_vLLM_Optimization_Lab.ipynb
+Output: notebooks/vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb
 """
 
 from __future__ import annotations
@@ -21,7 +21,7 @@ from pathlib import Path
 from typing import Any
 
 ROOT_DIR = Path(__file__).resolve().parents[1]
-OUT_PATH = ROOT_DIR / "notebooks" / "H100_vLLM_Optimization_Lab.ipynb"
+OUT_PATH = ROOT_DIR / "notebooks" / "vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb"
 
 
 def md_cell(text: str) -> dict[str, Any]:

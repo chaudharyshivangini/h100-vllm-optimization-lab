@@ -6,7 +6,7 @@ Captures the exact server-side signals needed to diagnose bottlenecks:
 - Running vs waiting queue depth
 - Preemptions (KV cache thrashing!)
 - Prefix cache hit rate
-- H100 GPU SM utilization, memory usage, and power draw (when nvidia-smi is present)
+- NVIDIA GPU SM utilization, memory usage, and power draw (when nvidia-smi is present)
 """
 
 from __future__ import annotations

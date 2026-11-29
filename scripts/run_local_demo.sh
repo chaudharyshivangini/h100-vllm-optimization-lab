@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Runs the entire H100 + vLLM End-to-End Learning Lab locally using the
-# built-in H100 physics simulator (zero GPU needed!).
+# Runs the full vLLM End-to-End Benchmarking Suite locally using the
+# built-in GPU physics simulator (zero GPU needed).
 #
 # Steps executed:
 # 1. Start simulated 00_baseline_bf16 -> run E2E pytest -> run benchmarks

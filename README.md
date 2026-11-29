@@ -91,7 +91,7 @@ To maintain scientific rigor when interpreting these baselines:
 ## Repository Layout
 
 ```text
-h100-vllm-optimization-lab/
+vllm-blackwell-inference-bench/
 ├── README.md                                        # Executive summary, verified results & architecture
 ├── pyproject.toml                                   # Installable Python package & pytest config
 ├── benchmarks/
@@ -104,10 +104,10 @@ h100-vllm-optimization-lab/
 │   ├── OPTIMIZATION_GUIDE.md                        # Hardware mental model & optimization ladder
 │   └── ROOFLINE_AND_QUEUEING_THEORY.md              # Roofline B*, GQA KV math, Little's Law & profiling
 ├── notebooks/
-│   ├── H100_vLLM_Optimization_Lab.ipynb             # Lab 1: Baseline -> Chunked -> APC -> FP8
+│   ├── vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb # Lab 1: Baseline -> Chunked -> APC -> FP8
 │   └── G4_Blackwell_Lab2_Advanced_Serving.ipynb     # Lab 2: 32B Wall, CUDA Graphs & Open-Loop Poisson
 ├── scripts/
-│   ├── check_h100_env.sh                            # GPU / SM / NVLink / CUDA / vLLM fingerprint
+│   ├── check_gpu_env.sh                             # GPU / SM / NVLink / CUDA / vLLM fingerprint
 │   ├── launch_vllm.py                               # Config-driven vLLM launcher
 │   ├── build_colab_notebook.py                      # Reproducible Lab 1 generator
 │   ├── build_lab2_notebook.py                       # Reproducible Lab 2 generator
@@ -128,9 +128,9 @@ pytest -v tests/test_unit_core.py       # 9/9 unit tests (Prometheus, workloads,
 bash scripts/run_local_demo.sh          # End-to-end baseline-vs-FP8 demo on local physics simulator
 ```
 
-### 2. Run on a Dedicated NVIDIA GPU Server (`H100` / `Blackwell` / `A100` / `L4`)
+### 2. Run on a Dedicated NVIDIA GPU Server (`Blackwell` / `A100` / `L4` / `T4` / `H100`)
 ```bash
-bash scripts/check_h100_env.sh
+bash scripts/check_gpu_env.sh
 python3 scripts/launch_vllm.py --experiment 00_baseline_bf16
 pytest -v tests/test_e2e_vllm.py
 python3 -m vllm_lab.runner --experiment 00_baseline_bf16 --workload balanced_chat --concurrencies 1,8,32,64
@@ -138,4 +138,4 @@ python3 -m vllm_lab.compare results/*.json --gpu-usd-per-hr 3.50 --out results/c
 ```
 
 ### 3. Run in Google Colab
-Upload [H100_vLLM_Optimization_Lab.ipynb](notebooks/H100_vLLM_Optimization_Lab.ipynb) (Lab 1) or [G4_Blackwell_Lab2_Advanced_Serving.ipynb](notebooks/G4_Blackwell_Lab2_Advanced_Serving.ipynb) (Lab 2), select your GPU runtime, and click **Runtime → Run all**.
+Upload [vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb](notebooks/vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb) (Lab 1) or [G4_Blackwell_Lab2_Advanced_Serving.ipynb](notebooks/G4_Blackwell_Lab2_Advanced_Serving.ipynb) (Lab 2), select your GPU runtime, and click **Runtime → Run all**.

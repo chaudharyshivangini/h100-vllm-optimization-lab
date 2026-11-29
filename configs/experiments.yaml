@@ -1,4 +1,5 @@
-# H100 + vLLM Progressive Optimization Experiment Matrix
+# Multi-Generation NVIDIA GPU + vLLM Progressive Optimization Experiment Matrix
+# Validated across Blackwell (SM120), Ampere (A100), Ada (L4), and Turing (T4); Hopper-ready.
 # Each step intentionally changes ONE major variable from the previous step
 # so you can attribute every latency & throughput change scientifically.
 #

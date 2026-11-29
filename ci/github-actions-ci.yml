@@ -29,13 +29,17 @@ jobs:
           python3 - <<'PY'
           import ast, json
           from pathlib import Path
-          nb = json.loads(Path("notebooks/H100_vLLM_Optimization_Lab.ipynb").read_text(encoding="utf-8"))
-          assert nb["nbformat"] == 4
-          for i, c in enumerate([x for x in nb["cells"] if x["cell_type"] == "code"], 1):
-              src = "".join(c["source"])
-              if not src.lstrip().startswith("%%bash"):
-                  compile(src, f"<cell-{i}>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
-          print(f"Verified {len(nb['cells'])} notebook cells cleanly.")
+          for nb_name in (
+              "notebooks/vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb",
+              "notebooks/G4_Blackwell_Lab2_Advanced_Serving.ipynb",
+          ):
+              nb = json.loads(Path(nb_name).read_text(encoding="utf-8"))
+              assert nb["nbformat"] == 4
+              for i, c in enumerate([x for x in nb["cells"] if x["cell_type"] == "code"], 1):
+                  src = "".join(c["source"])
+                  if not src.lstrip().startswith("%%bash"):
+                      compile(src, f"<{nb_name}:cell-{i}>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+              print(f"Verified {len(nb['cells'])} cells in {nb_name} cleanly.")
           PY
 
       - name: Validate experiment YAML schema

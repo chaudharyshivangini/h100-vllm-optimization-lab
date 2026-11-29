@@ -109,7 +109,7 @@ And always capture **server-side telemetry** alongside client metrics:
 > **Golden Rule of Performance Engineering**: If you don't have a clean, reproducible baseline, you aren't optimizing—you're guessing.
 
 ### Checklist for a Scientific Baseline
-1. **Fingerprint the Environment** (`scripts/check_h100_env.sh`):
+1. **Fingerprint the Environment** (`scripts/check_gpu_env.sh`):
    - Record exact GPU SKU (SXM5 vs PCIe), driver, CUDA, PyTorch, vLLM version, and model revision.
    - Check GPU clocks & power limit (`nvidia-smi -q -d POWER,CLOCK`).
 2. **Keep Baseline Simple & Honest (`00_baseline_bf16`)**:
@@ -199,7 +199,7 @@ Use this decision table after every benchmark run:
 1. **Local CI & Smoke Verification (No GPU Required):**
    - Run `pytest -v tests/test_unit_core.py` and `bash scripts/run_local_demo.sh` to validate the streaming client, Prometheus parser, SLO evaluator, and comparison generator against the local physics simulator.
 2. **Production GPU Benchmarking Workflow:**
-   - **Fingerprint Hardware:** Execute `bash scripts/check_h100_env.sh` to record exact GPU SKU, compute capability (`SM75`–`SM120`), NVLink topology, driver, CUDA, and vLLM versions.
+   - **Fingerprint Hardware:** Execute `bash scripts/check_gpu_env.sh` to record exact GPU SKU, compute capability (`SM75`–`SM120`), NVLink topology, driver, CUDA, and vLLM versions.
    - **Baseline Run:** Launch `00_baseline_bf16` via `python3 scripts/launch_vllm.py --experiment 00_baseline_bf16`, pass `pytest -v tests/test_e2e_vllm.py`, and execute concurrency sweeps via `vllm_lab.runner`.
    - **Single-Variable Ablations:** Progress through `01_kv_memory_tuned` → `05_fp8_weights_and_kv`, re-running the Layer 3 quantization guardrail after enabling FP8, and compare all runs with `python3 -m vllm_lab.compare results/*.json`.
 3. **Production Validation Checks:**

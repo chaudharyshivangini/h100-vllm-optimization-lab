@@ -3,7 +3,7 @@ requires = ["setuptools>=68.0"]
 build-backend = "setuptools.build_meta"
 
 [project]
-name = "vllm-h100-optimization-lab"
+name = "vllm-blackwell-inference-bench"
 version = "0.2.0"
 description = "Production-grade end-to-end LLM serving benchmark, roofline profiler, and optimization harness for vLLM across NVIDIA Blackwell, Hopper, Ampere, Ada, and Turing GPUs."
 readme = "README.md"

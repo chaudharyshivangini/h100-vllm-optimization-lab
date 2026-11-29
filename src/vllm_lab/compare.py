@@ -56,7 +56,7 @@ def compare_reports(
         by_workload.setdefault(rep["workload"], []).append(rep)
 
     lines: list[str] = [
-        "# H100 + vLLM Optimization Comparison Report\n",
+        "# vLLM GPU Inference Optimization Comparison Report\n",
         f"_Unit economics assume `${gpu_usd_per_hr:.2f}/hr` GPU cost (override with `--gpu-usd-per-hr`)._\n",
     ]
 
