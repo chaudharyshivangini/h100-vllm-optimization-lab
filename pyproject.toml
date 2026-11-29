@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "vllm-h100-optimization-lab"
 version = "0.2.0"
-description = "Production-grade end-to-end LLM serving benchmark, roofline profiler, and optimization harness for vLLM on NVIDIA H100/A100/L4 GPUs."
+description = "Production-grade end-to-end LLM serving benchmark, roofline profiler, and optimization harness for vLLM across NVIDIA Blackwell, Hopper, Ampere, Ada, and Turing GPUs."
 readme = "README.md"
 requires-python = ">=3.10"
 license = { text = "MIT" }

@@ -10,6 +10,8 @@ A **production-oriented end-to-end LLM inference benchmarking, roofline profilin
 
 Built around **first-principles GPU systems engineering**: analytical roofline validation (**MBU / MFU**), PagedAttention KV-cache capacity & preemption profiling, **CUDA Graphs vs. eager** kernel-launch isolation, **open-loop Poisson arrival queueing (Little's Law $L = \lambda W$)**, **4-layer quantization correctness gates**, and **SLO-constrained Goodput unit economics (`$/1M Goodput Tokens`)**.
 
+> **Featured Technical Report:** Read **[Empirical Roofline & Serving Economics of vLLM Across 4 NVIDIA GPU Generations](docs/TECHNICAL_REPORT_4_GPU_GENERATIONS.md)** for the full cross-architecture analysis (Turing `SM75`, Ampere `SM80`, Ada `SM89`, and 96 GB Blackwell `SM120`).
+
 ---
 
 ## Executive Summary — 4-Generation Real Hardware Results
@@ -98,6 +100,7 @@ h100-vllm-optimization-lab/
 │   └── runs/                                        # Detailed per-run reports & post-mortems
 ├── configs/experiments.yaml                         # Single-variable vLLM ablation matrix & SLOs
 ├── docs/
+│   ├── TECHNICAL_REPORT_4_GPU_GENERATIONS.md        # Publishable 4-generation empirical roofline & serving report
 │   ├── OPTIMIZATION_GUIDE.md                        # Hardware mental model & optimization ladder
 │   └── ROOFLINE_AND_QUEUEING_THEORY.md              # Roofline B*, GQA KV math, Little's Law & profiling
 ├── notebooks/

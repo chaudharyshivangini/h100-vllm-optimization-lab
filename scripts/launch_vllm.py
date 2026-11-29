@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Pedagogical vLLM Server Launcher for H100 Optimization Experiments.
+Config-Driven vLLM Server Launcher for GPU Optimization Experiments.
 
 Reads an experiment profile from configs/experiments.yaml, prints the exact
 `vllm serve` command along with an explanation of every optimization flag,
@@ -62,7 +62,7 @@ def main() -> None:
     parser.add_argument("--config", type=Path, default=DEFAULT_CONFIG, help="Path to experiments.yaml")
     parser.add_argument("--model", default=None, help="Override Hugging Face model ID")
     parser.add_argument("--port", type=int, default=None, help="Override server port")
-    parser.add_argument("--dry-run", action="store_true", help="Print the vllm serve command and lesson notes without launching")
+    parser.add_argument("--dry-run", action="store_true", help="Print the resolved vllm serve command and experiment notes without launching")
     parser.add_argument("--list", action="store_true", help="List all available experiment profiles")
     args = parser.parse_args()
 

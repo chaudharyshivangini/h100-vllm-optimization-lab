@@ -1,5 +1,5 @@
 """
-Pedagogical workload generators for H100 + vLLM benchmarking.
+Deterministic synthetic workload generators for controlled vLLM bottleneck isolation.
 
 Each workload is crafted to expose a specific serving bottleneck:
 - balanced_chat:      General mixed chat baseline (medium prompts, medium decode).

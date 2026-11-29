@@ -36,7 +36,7 @@ echo "============================================================"
     fi
   else
     echo "[WARN] nvidia-smi not found. You are likely on a non-GPU machine (e.g. macOS)."
-    echo "       Use 'bash scripts/run_local_demo.sh' to practice locally with the H100 simulator."
+    echo "       Use 'bash scripts/run_local_demo.sh' for local CPU-only CI/smoke verification."
   fi
 
   echo ""

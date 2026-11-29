@@ -1,25 +1,23 @@
-# H100 + vLLM Inference Optimization: End-to-End Learning Lesson
+# vLLM GPU Inference Optimization Guide (Blackwell · Hopper · Ampere · Ada)
 
-Welcome to the hands-on lab for **LLM inference benchmarking and optimization on NVIDIA H100 GPUs using vLLM**.
-
-By the end of this lesson, you will not just copy-paste vLLM flags—you will understand **why** each optimization works at the hardware level (HBM3 memory bandwidth, Hopper Tensor Cores, KV cache geometry, continuous batching) and how to prove every gain with an automated **end-to-end (E2E) test & benchmark harness**.
+A production reference guide for **LLM inference benchmarking and optimization with vLLM** across NVIDIA GPU architectures — grounding every serving flag in physical hardware limits (HBM/GDDR bandwidth, Tensor Core compute, PagedAttention KV-cache geometry, and continuous batching).
 
 ---
 
 ## Table of Contents
 
-0. [Quick Plain-English Acronym Decoder (Read First!)](#quick-plain-english-acronym-decoder-read-first)
-1. [Module 0: Hardware & LLM Serving Mental Model (H100 Edition)](#module-0-hardware--llm-serving-mental-model-h100-edition)
-2. [Module 1: The Metrics That Actually Matter](#module-1-the-metrics-that-actually-matter)
-3. [Module 2: Step 1 — Establishing a Clean, Trustworthy Baseline](#module-2-step-1--establishing-a-clean-trustworthy-baseline)
-4. [Module 3: Anatomy of an End-to-End Serving Test](#module-3-anatomy-of-an-end-to-end-serving-test)
-5. [Module 4: The Optimization Ladder (One Knob at a Time)](#module-4-the-optimization-ladder-one-knob-at-a-time)
-6. [Module 5: Diagnosing Bottlenecks from Telemetry](#module-5-diagnosing-bottlenecks-from-telemetry)
-7. [Module 6: Hands-On Lab Exercises](#module-6-hands-on-lab-exercises)
+0. [Metric Reference & Definitions](#metric-reference--definitions)
+1. [Section 1: Hardware & LLM Serving Mental Model](#section-1-hardware--llm-serving-mental-model)
+2. [Section 2: Core Serving Metrics & Goodput](#section-2-core-serving-metrics--goodput)
+3. [Section 3: Establishing a Reproducible Baseline](#section-3-establishing-a-reproducible-baseline)
+4. [Section 4: 4-Layer End-to-End Verification Gate](#section-4-4-layer-end-to-end-verification-gate)
+5. [Section 5: Single-Variable Optimization Ladder](#section-5-single-variable-optimization-ladder)
+6. [Section 6: Bottleneck Diagnosis Matrix](#section-6-bottleneck-diagnosis-matrix)
+7. [Section 7: Reproducible Benchmark Execution Checklist](#section-7-reproducible-benchmark-execution-checklist)
 
 ---
 
-## Quick Plain-English Acronym Decoder (Read First!)
+## Metric Reference & Definitions
 
 When you run a benchmark, you'll see a summary line like:
 `C= 1 | out= 96.9 tok/s | TTFT p95= 24.7ms | TPOT p95= 10.2ms | ITL p99= 42.7ms | KV peak= 0.0% | APC= 0.0% | SLO=PASS`
@@ -40,7 +38,7 @@ Here is what every single piece means in plain English:
 
 ---
 
-## Module 0: Hardware & LLM Serving Mental Model (H100 Edition)
+## Section 1: Hardware & LLM Serving Mental Model
 
 Before tuning a single flag, internalize **two facts** about LLM inference on an NVIDIA H100.
 
@@ -87,7 +85,7 @@ Suppose we serve **Qwen2.5-7B** or **Llama-3.1-8B** in **BF16** (~16 GB of weigh
 
 ---
 
-## Module 1: The Metrics That Actually Matter
+## Section 2: Core Serving Metrics & Goodput
 
 Never judge a serving stack by a single number like "average tokens/sec." Always measure **four dimensions together**:
 
@@ -106,7 +104,7 @@ And always capture **server-side telemetry** alongside client metrics:
 
 ---
 
-## Module 2: Step 1 — Establishing a Clean, Trustworthy Baseline
+## Section 3: Establishing a Reproducible Baseline
 
 > **Golden Rule of Performance Engineering**: If you don't have a clean, reproducible baseline, you aren't optimizing—you're guessing.
 
@@ -126,7 +124,7 @@ And always capture **server-side telemetry** alongside client metrics:
 
 ---
 
-## Module 3: Anatomy of an End-to-End Serving Test
+## Section 4: 4-Layer End-to-End Verification Gate
 
 A production-ready E2E test (`tests/test_e2e_vllm.py`) validates **four layers**, not just speed:
 
@@ -140,7 +138,7 @@ A production-ready E2E test (`tests/test_e2e_vllm.py`) validates **four layers**
 
 ---
 
-## Module 4: The Optimization Ladder (One Knob at a Time)
+## Section 5: Single-Variable Optimization Ladder
 
 In `configs/experiments.yaml`, each experiment changes **one major variable** from the previous step so you can attribute every millisecond gained:
 
@@ -181,7 +179,7 @@ In `configs/experiments.yaml`, each experiment changes **one major variable** fr
 
 ---
 
-## Module 5: Diagnosing Bottlenecks from Telemetry
+## Section 6: Bottleneck Diagnosis Matrix
 
 Use this decision table after every benchmark run:
 
@@ -196,20 +194,16 @@ Use this decision table after every benchmark run:
 
 ---
 
-## Module 6: Hands-On Lab Exercises
+## Section 7: Reproducible Benchmark Execution Checklist
 
-Follow these steps in order (you can practice the full workflow right now on your Mac with the built-in simulator, then run identically on an H100!):
-
-1. **Run the Local Practice Loop (No GPU Needed)**:
-   - Launch the simulated H100 server in baseline mode, run `pytest`, run the benchmark sweep, then switch to optimized profiles and run `compare.py` to see the full delta table.
-2. **Run on a Real H100**:
-   - Step A: Execute `bash scripts/check_h100_env.sh` to verify Compute Capability `9.0` (Hopper), HBM3 memory, and vLLM version.
-   - Step B: Start `00_baseline_bf16` via `python3 scripts/launch_vllm.py --experiment 00_baseline_bf16`.
-   - Step C: Run `pytest -v tests/test_e2e_vllm.py` to validate correctness + SLOs.
-   - Step D: Run the full concurrency sweep across workloads via `python3 -m vllm_lab.runner --experiment 00_baseline_bf16 --workload balanced_chat`.
-   - Step E: Progress through `01_kv_memory_tuned` → `05_fp8_weights_and_kv`, then compare all runs with `python3 -m vllm_lab.compare results/*.json`.
-3. **Self-Check Questions (Answer from your own data!)**:
-   - At what concurrency does **TPOT** first cross `30 ms` on your baseline? Why?
-   - On `shared_prefix_rag`, how much did `--enable-prefix-caching` reduce **TTFT P95** vs **TPOT P50**? Why did one drop dramatically while the other barely moved?
-   - On `mixed_long_prefill`, compare **P99 ITL** before and after `--enable-chunked-prefill`.
-   - Did `--quantization fp8` + `--kv-cache-dtype fp8` pass all greedy correctness assertions in `tests/test_e2e_vllm.py`?
+1. **Local CI & Smoke Verification (No GPU Required):**
+   - Run `pytest -v tests/test_unit_core.py` and `bash scripts/run_local_demo.sh` to validate the streaming client, Prometheus parser, SLO evaluator, and comparison generator against the local physics simulator.
+2. **Production GPU Benchmarking Workflow:**
+   - **Fingerprint Hardware:** Execute `bash scripts/check_h100_env.sh` to record exact GPU SKU, compute capability (`SM75`–`SM120`), NVLink topology, driver, CUDA, and vLLM versions.
+   - **Baseline Run:** Launch `00_baseline_bf16` via `python3 scripts/launch_vllm.py --experiment 00_baseline_bf16`, pass `pytest -v tests/test_e2e_vllm.py`, and execute concurrency sweeps via `vllm_lab.runner`.
+   - **Single-Variable Ablations:** Progress through `01_kv_memory_tuned` → `05_fp8_weights_and_kv`, re-running the Layer 3 quantization guardrail after enabling FP8, and compare all runs with `python3 -m vllm_lab.compare results/*.json`.
+3. **Production Validation Checks:**
+   - Identify the concurrency knee where **TPOT P95** crosses `35 ms` and verify `vllm:num_preemptions_total == 0`.
+   - Confirm `shared_prefix_rag` achieves `>= 80%` APC hit rate with a sharp TTFT P95 drop and Copy-on-Write KV reduction.
+   - Confirm `mixed_long_prefill` shows a clear **ITL P99** reduction under `--enable-chunked-prefill`.
+   - Confirm `--quantization=fp8` + `--kv-cache-dtype=fp8` passes all deterministic correctness assertions in `tests/test_e2e_vllm.py`.
