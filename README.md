@@ -3,7 +3,7 @@
 [![Python 3.10+](https://img.shields.io/badge/python-3.10%2B-blue.svg)](https://www.python.org/)
 [![Serving Engine: vLLM](https://img.shields.io/badge/serving-vLLM%200.34-orange.svg)](https://docs.vllm.ai/)
 [![PyTorch & CUDA 13](https://img.shields.io/badge/CUDA-13.0%20%7C%20Blackwell%20SM120-76B900.svg)](https://developer.nvidia.com/)
-[![Unit Tests](https://img.shields.io/badge/tests-13%2F13%20passing-brightgreen.svg)](tests/test_unit_core.py)
+[![Unit Tests](https://img.shields.io/badge/tests-14%2F14%20passing-brightgreen.svg)](tests/test_unit_core.py)
 [![License: MIT](https://img.shields.io/badge/license-MIT-green.svg)](LICENSE)
 
 A **production-oriented end-to-end LLM inference benchmarking, roofline profiling, and controlled optimization suite** for **vLLM**, empirically validated across **4 NVIDIA GPU architectures** — **Blackwell (`SM120`)**, **Ada (`SM89`)**, **Ampere (`SM80`)**, and **Turing (`SM75`)** — covering models from **3B to 32B parameters**.
@@ -123,12 +123,14 @@ vllm-blackwell-inference-bench/
 ├── notebooks/
 │   ├── vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb # Lab 1: Baseline -> Chunked -> APC -> FP8 (Runs 001–004)
 │   ├── G4_Blackwell_Lab2_Advanced_Serving.ipynb     # Lab 2: 32B Wall, CUDA Graphs & Open-Loop Poisson (Run 005)
+│   ├── G4_Blackwell_Prod_32B_Optimization_Ladder.ipynb # Prod Lab (Ready to Run): 6-Stage Mixed Heavy-Workload Ladder
 │   └── G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb  # Lab 3 (Ready to Run): NVFP4 Pareto, lm-eval, torch.profiler & Bursty CI
 ├── scripts/
 │   ├── check_gpu_env.sh                             # GPU / SM / NVLink / CUDA / vLLM fingerprint
 │   ├── launch_vllm.py                               # Config-driven vLLM launcher
 │   ├── build_colab_notebook.py                      # Reproducible Lab 1 generator
 │   ├── build_lab2_notebook.py                       # Reproducible Lab 2 generator
+│   ├── build_prod_optimization_lab.py               # Reproducible 6-Stage Production Optimization Lab generator
 │   ├── build_lab3_notebook.py                       # Reproducible Lab 3 generator
 │   └── run_local_demo.sh                            # Zero-GPU local E2E demo via physics simulator
 ├── src/vllm_lab/                                    # Streaming client, telemetry, runner (trials CI + Poisson), compare, guardrails
@@ -143,7 +145,7 @@ vllm-blackwell-inference-bench/
 ### 1. Run Locally Without a GPU (Unit Tests + Full Simulated E2E Harness)
 ```bash
 pip install -e ".[dev]"
-pytest -v tests/test_unit_core.py       # 13/13 unit tests (Prometheus, workloads, bootstrap CI, economics, notebook guards)
+pytest -v tests/test_unit_core.py       # 14/14 unit tests (Prometheus, workloads, bootstrap CI, economics, notebook guards)
 bash scripts/run_local_demo.sh          # End-to-end baseline-vs-FP8 demo on local physics simulator
 ```
 
@@ -163,6 +165,7 @@ python3 -m vllm_lab.compare results/*.json --gpu-usd-per-hr 3.50 --out results/c
 Upload one of the standalone notebooks to a GPU runtime and execute all cells:
 - **Lab 1:** [vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb](notebooks/vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb) — Baseline → Chunked Prefill → APC → FP8
 - **Lab 2:** [G4_Blackwell_Lab2_Advanced_Serving.ipynb](notebooks/G4_Blackwell_Lab2_Advanced_Serving.ipynb) — 32B Wall, CUDA Graphs & Open-Loop Poisson
+- **Production Heavy-Workload Lab (*Ready to Run — 6-Stage Single-Variable `32B` Optimization Ladder*):** [G4_Blackwell_Prod_32B_Optimization_Ladder.ipynb](notebooks/G4_Blackwell_Prod_32B_Optimization_Ladder.ipynb)
 - **Lab 3 (*Ready-to-Run Next Harness — NVFP4 Pareto, `lm-eval`, `torch.profiler` & Bursty Trace CI*):** [G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb](notebooks/G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb)
 
 </details>

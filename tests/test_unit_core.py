@@ -205,3 +205,55 @@ def test_compare_reports_computes_goodput_unit_economics(tmp_path: Path) -> None
 def test_percentile_interpolation() -> None:
     assert percentile([10.0, 20.0, 30.0, 40.0], 50) == 25.0
     assert percentile([], 95) == 0.0
+
+
+def test_prod_optimization_ladder_notebook_schema_invariants_and_token_budget() -> None:
+    """Verify 6-stage Production Heavy-Workload Optimization Lab AST, safety guards, and 0-HTTP-400 prompt budget."""
+    import ast
+
+    nb_path = Path(__file__).resolve().parents[1] / "notebooks" / "G4_Blackwell_Prod_32B_Optimization_Ladder.ipynb"
+    nb = json.loads(nb_path.read_text(encoding="utf-8"))
+    assert nb["nbformat"] == 4
+    code_cells = ["".join(c["source"]) for c in nb["cells"] if c["cell_type"] == "code"]
+    assert len(code_cells) >= 10
+
+    for i, src in enumerate(code_cells, 1):
+        if not src.lstrip().startswith("%%bash"):
+            compile(src, f"<prod-ladder:cell-{i}>", "exec", flags=ast.PyCF_ALLOW_TOP_LEVEL_AWAIT)
+
+    all_code = "\n".join(code_cells)
+    # 1. All 6 single-variable stages present
+    for stage_name in (
+        "00_prod_naive_bf16",
+        "01_add_fp8_weights",
+        "02_add_fp8_kv_headroom",
+        "03_add_chunked_prefill",
+        "04_add_prefix_caching",
+        "05_prod_tuned_budget",
+    ):
+        assert stage_name in all_code, f"Missing stage {stage_name}"
+
+    # 2. Credit & backend safety invariants
+    assert "REQUIRE_G4_BLACKWELL = True" in all_code
+    assert "HARD_BLOCK_EXPERIMENTS = False" in all_code
+    assert 'os.environ.setdefault("VLLM_USE_FLASHINFER_SAMPLER", "0")' in all_code
+    assert 'os.environ.setdefault("VLLM_ATTENTION_BACKEND", "FLASH_ATTN")' not in all_code
+    assert "--disable-log-requests" not in all_code
+
+    # 3. Execute workload generator snippet and verify all 3 traffic classes stay safely under MAX_MODEL_LEN=4096
+    engine_cell = next(c for c in code_cells if "def build_prod_heavy_workload" in c)
+    ns: dict = {}
+    # Extract everything up to class VLLMServerManager to test pure workload generation without GPU/Colab deps
+    wl_code = engine_cell.split("class VLLMServerManager:")[0].replace(
+        "RESULTS_DIR.mkdir(parents=True, exist_ok=True)", "pass"
+    )
+    exec(wl_code, ns)  # noqa: S102
+    reqs = ns["build_prod_heavy_workload"](100, seed=42)
+    assert len(reqs) == 100
+    classes = {r.traffic_class for r in reqs}
+    assert classes == {"rag_shared", "code_long", "copilot_short"}
+    # Conservative upper bound (1.85 tok/word for code + completion max_tokens) must stay well under 4096
+    for r in reqs:
+        words = len(" ".join(m["content"] for m in r.messages).split())
+        est_total_tok = int(words * 1.85) + r.max_tokens
+        assert est_total_tok < 3600, f"{r.req_id} ({r.traffic_class}) too long: {words}w (~{est_total_tok} tok)"

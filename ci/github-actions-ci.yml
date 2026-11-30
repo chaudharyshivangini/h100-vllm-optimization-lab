@@ -33,6 +33,7 @@ jobs:
               "notebooks/vLLM_Blackwell_MultiGen_Lab1_Optimization.ipynb",
               "notebooks/G4_Blackwell_Lab2_Advanced_Serving.ipynb",
               "notebooks/G4_Blackwell_Lab3_NVFP4_Eval_Profiler.ipynb",
+              "notebooks/G4_Blackwell_Prod_32B_Optimization_Ladder.ipynb",
           ):
               nb = json.loads(Path(nb_name).read_text(encoding="utf-8"))
               assert nb["nbformat"] == 4
