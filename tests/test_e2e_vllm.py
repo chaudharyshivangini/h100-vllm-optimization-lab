@@ -1,5 +1,5 @@
 """
-End-to-End Serving Test Suite for H100 + vLLM.
+End-to-End Serving Test Suite for Multi-GPU-Gen + vLLM (Blackwell / A100 / L4 / T4).
 
 Validates FOUR layers before you trust any baseline or optimization:
 1. Liveness & Model Discovery (/health, /v1/models)
@@ -123,7 +123,7 @@ def test_03_quantization_and_correctness_guardrail() -> None:
             "messages": [
                 {
                     "role": "user",
-                    "content": 'Return ONLY valid JSON with keys "status" set to "ok" and "gpu" set to "H100".',
+                    "content": 'Return ONLY valid JSON with keys "status" set to "ok" and "gpu" set to "Blackwell".',
                 }
             ],
             "max_tokens": 32,

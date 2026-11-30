@@ -53,7 +53,7 @@ def build_notebook() -> dict[str, Any]:
     cells.append(
         md_cell(
             """
-# H100 + vLLM End-to-End Baseline & Optimization Lab (Credit-Optimized Colab Edition)
+# Multi-Generation GPU + vLLM End-to-End Baseline & Optimization Lab (Credit-Optimized Colab Edition)
 
 This notebook runs a **real vLLM serving engine** on GPU hardware and walks you step-by-step from a **clean baseline** through **Chunked Prefill**, **Automatic Prefix Caching**, and **FP8 Weights + FP8 KV Cache** — while actively protecting your **Colab Compute Unit credits**.
 

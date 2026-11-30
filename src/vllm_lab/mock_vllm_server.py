@@ -1,11 +1,11 @@
 """
-Lightweight H100 + vLLM Physics Simulator (No GPU Required).
+Lightweight Multi-GPU-Gen + vLLM Physics Simulator (No GPU Required).
 
 Lets you run the exact same E2E pytest suite, concurrency benchmark runner,
 and comparison reporter locally on macOS/Linux to learn the workflow before
-running on a real NVIDIA H100.
+running on a real Blackwell / Multi-Gen GPU (RTX PRO 6000 Blackwell, A100, L4, T4).
 
-Models real H100 serving phenomena:
+Models real Blackwell / Multi-Gen vLLM serving phenomena:
 - Baseline BF16: higher weight-read TPOT, long-prefill ITL stalls without chunked
   prefill, full prefill latency without prefix caching, higher KV cache pressure.
 - Chunked Prefill: eliminates long-prefill ITL stalls.
@@ -127,14 +127,14 @@ def deterministic_reply(messages: list[dict[str, str]], max_tokens: int) -> str:
     if "17 * 23" in low or "17*23" in low:
         return "391"
     if "valid json" in low and '"status"' in low:
-        return '{"status": "ok", "gpu": "H100"}'
+        return '{"status": "ok", "gpu": "Blackwell"}'
     if "capital of france" in low:
         return "Paris"
 
     base_words = (
-        "On NVIDIA H100 GPUs vLLM separates compute-bound prefill from "
+        "On NVIDIA Blackwell and multi-generation GPUs vLLM separates compute-bound prefill from "
         "memory-bandwidth-bound decode using PagedAttention continuous batching "
-        "Hopper FP8 Tensor Cores chunked prefill and automatic prefix caching "
+        "FP8 Tensor Cores chunked prefill and automatic prefix caching "
         "to maximize goodput under strict TTFT and TPOT latency SLOs."
     ).split()
     out: list[str] = []
@@ -368,7 +368,7 @@ class MockVLLMServer:
     async def serve_forever(self) -> None:
         self._server = await asyncio.start_server(self.handle_client, self.host, self.port)
         print(
-            f"[mock-vllm] Simulating H100 profile='{self.state.profile.name}' "
+            f"[mock-vllm] Simulating Multi-GPU-Gen vLLM profile='{self.state.profile.name}' "
             f"at http://{self.host}:{self.port} (model={self.state.profile.model})",
             flush=True,
         )
@@ -377,7 +377,7 @@ class MockVLLMServer:
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Run local H100 vLLM physics simulator.")
+    parser = argparse.ArgumentParser(description="Run local Blackwell / Multi-Gen vLLM physics simulator.")
     parser.add_argument("--profile", default="00_baseline_bf16", choices=sorted(PROFILES.keys()))
     parser.add_argument("--host", default="127.0.0.1")
     parser.add_argument("--port", type=int, default=8000)
